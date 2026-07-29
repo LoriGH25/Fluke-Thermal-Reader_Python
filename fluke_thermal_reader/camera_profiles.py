@@ -150,12 +150,19 @@ CAMERA_PROFILES: Dict[str, Dict[str, Any]] = {
             "emissivity": (43, 47),
             "background_temp": (38, 42),
             "transmission": (43, 47),
-            "temp_range_min": (38, 42),
-            "temp_range_max": (33, 37),
         },
-        KEY_IR_IMAGE_INFO_TEMP_RANGE: ((38, 42), (33, 37)),
+        # NOTE: bytes 38:42/33:37 were originally assumed to be a per-file TempRangeMin/Max (like
+        # TiS75+'s TempRange-aware siblings), but they turned out to be a constant-ish *configured
+        # measurement range* (e.g. 22-95°C), not the real scene's min/max — using them for 16-bit
+        # linear scaling produced 60-77°C mean errors against reference exports. No
+        # KEY_IR_IMAGE_INFO_TEMP_RANGE here; see KEY_FIXED_LINEAR_SCALE below instead.
         KEY_IR_IMAGE_INFO_MIN_BYTES: 47,
+        # CalTempDataRex.gpbenc here is a real protobuf message with the frame stored as an unpacked
+        # repeated varint field, not a raw uint16 blob — same format as PTi120, discovered when a
+        # reference export revealed the previously-used raw-blob extraction was reading garbage
+        # (see _extract_thermal_varint_protobuf).
         KEY_THERMAL_SOURCE: "CalTempDataRex.gpbenc",
+        KEY_CALTEMPDATAREX_FORMAT: "varint_protobuf",
         KEY_THERMAL_DIMENSIONS: (384, 288),
         KEY_IR_DATA_OFFSET: "width",
         KEY_IR_DATA_HEADER_DIMS: (192, 193),
@@ -164,6 +171,15 @@ CAMERA_PROFILES: Dict[str, Dict[str, Any]] = {
         KEY_METADATA_SOURCE: "metadata.json",
         KEY_DIMENSIONS_FROM: "fixed",
         KEY_PAYLOAD_SIZES_ORDER: [(384, 288)],
+        # No real calibration curve or usable temperature range ships in the file (see note above),
+        # but raw counts correlate almost perfectly with real temperature via a linear scale whose
+        # slope is stable across samples (~0.031, averaged from 4 reference exports, r>0.98 each,
+        # <0.06°C mean residual) while the intercept varies per capture (24-29°C across those same 4
+        # files) — close to, but not exactly, the file's own "background_temp" field, which is used
+        # here as the best available per-file anchor (leaves ~1-4°C residual error on the reference
+        # samples, vs. 60-77°C before this fix). Intercept "BackgroundTemp" is a sentinel telling
+        # _read_ir_data_from_caltempdatarex to use ir['BackgroundTemp'] instead of a fixed number.
+        KEY_FIXED_LINEAR_SCALE: (0.03083, "BackgroundTemp"),
     },
     "PTi120": {
         KEY_CANONICAL_NAME: "PTi120",

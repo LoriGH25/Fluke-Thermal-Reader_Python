@@ -111,7 +111,10 @@ Tested and working with:
 
 - **Fluke Ti480P**
 - **Fluke Ti300**
-- **Fluke TiS75+**
+- **Fluke TiS75+** — verified against 4 reference exports (mean error 0.4-4.4°C depending on file).
+  Its file format has no real embedded calibration curve or usable temperature range, so readings
+  use a fixed slope (stable across all 4 references) plus the file's own background-temperature
+  field as the best available per-file offset — not a perfect per-file calibration, but close.
 - **Fluke PTi120** — verified against a reference export (mean error ~0.07°C). Its calibration data
   has no real embedded curve, so temperature comes from a fixed linear scale fit against that one
   reference rather than from data in the file itself — accuracy on other units/scenes isn't
@@ -215,7 +218,15 @@ See the `LICENSE` file in the repository.
 
 ## Changelog
 
-### 0.3.0 (2026-07-28)
+### 0.3.0 (2026-07-29)
+- **Fix (correctness, TiS75+)**: TiS75+ thermal frames were being extracted with the wrong strategy
+  (a raw-uint16-blob fallback instead of the varint-protobuf format it actually uses, the same format
+  as PTi120) and, separately, any negative decoded value was treated as an invalid pixel instead of
+  only the real `-1` sentinel — together these produced 60-77°C mean errors against reference exports
+  while still "looking" plausible (a smooth 22-95°C-ish image). Both are fixed; remaining error after
+  the fix is 0.4-4.4°C, limited by the lack of a real per-file calibration in the format itself (see
+  `CLAUDE.md`). This is why "looks plausible" was never sufficient validation for this file format,
+  and TiS75+ regression tests with real reference exports are now part of the test suite.
 - **Fix (correctness)**: `CalibrationData.gpbenc` can contain multiple calibration tables (e.g.
   standard vs. extended high-temperature range); the parser now picks the correct one instead of
   silently merging them, which previously produced errors of 300°C+ on Ti300 files with a

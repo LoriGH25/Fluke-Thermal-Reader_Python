@@ -200,10 +200,14 @@ class IS2Parser:
     @staticmethod
     def _varint_values_to_counts(values: list) -> np.ndarray:
         """Reinterpret protobuf varint values as signed int64: Fluke encodes an invalid/edge-pixel
-        sentinel as -1, which decodes as 2**64-1 when read as an unsigned varint. Sentinel -> NaN."""
+        sentinel as exactly -1, which decodes as 2**64-1 when read as an unsigned varint (-> NaN).
+        Other negative values are legitimate readings below the frame's zero-count reference, not
+        invalid pixels — confirmed empirically on TiS75+ samples, where treating every negative value
+        as invalid left ~88% of the image as NaN even though those counts correlate with real
+        temperatures once decoded (r>0.98)."""
         signed = np.array(values, dtype=np.uint64).astype(np.int64)
         counts = signed.astype(np.float64)
-        counts[signed < 0] = np.nan
+        counts[signed == -1] = np.nan
         return counts
 
     def _extract_thermal_varint_protobuf(self, raw: bytes, payload_sizes_order: list) -> tuple:
@@ -590,11 +594,16 @@ class IS2Parser:
         transmission = unpack('<f', ir_image_info[layout["transmission"][0]:layout["transmission"][1]])[0]
         emissivity = unpack('<f', ir_image_info[layout["emissivity"][0]:layout["emissivity"][1]])[0]
         backgroundtemperature = unpack('<f', ir_image_info[layout["background_temp"][0]:layout["background_temp"][1]])[0]
-        if "Emissivity" not in ir:
+        # _read_image_properties() always sets Emissivity/BackgroundTemp (real value from JSON, or its
+        # own hardcoded default when JSON has neither) before this runs, so "not in ir" is never true
+        # here — treat an exact match on that default as "still unset" too, so a real per-file value
+        # from IRImageInfo.gpbenc (binary; this file's own metadata rather than a generic fallback)
+        # can still take over for models whose JSON metadata doesn't carry these fields (e.g. TiS75+).
+        if "Emissivity" not in ir or ir["Emissivity"] == 0.95:
             ir['Emissivity'] = emissivity
         if 'Transmission' not in ir:
             ir['Transmission'] = transmission if (0 < transmission <= 1) else 1.0
-        if "BackgroundTemp" not in ir:
+        if "BackgroundTemp" not in ir or ir["BackgroundTemp"] == 20:
             ir['BackgroundTemp'] = backgroundtemperature
         # 16-bit scaling: read temp range from IRImageInfo when defined in profile (e.g. TiS75+)
         temp_range = profile.get(KEY_IR_IMAGE_INFO_TEMP_RANGE)
@@ -758,6 +767,8 @@ class IS2Parser:
             ir["data"] = scale_uint16_to_temperature(counts_2d, float(t_lo), float(t_hi))
         elif fixed_scale is not None:
             slope, intercept = fixed_scale
+            if intercept == "BackgroundTemp":
+                intercept = float(ir.get("BackgroundTemp", ir.get("backgroundtemperature", 20.0)))
             ir["data"] = counts_to_temperature_fixed_scale(counts_2d, slope, intercept)
         else:
             bg = float(ir.get("BackgroundTemp", ir.get("backgroundtemperature", 20.0)))

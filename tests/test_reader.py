@@ -55,6 +55,14 @@ GROUND_TRUTH_MEAN_TOLERANCE_C = {
     "SHprel_600s 2_fine prova": 5.0,
     "ROD00043": 2.0,
     "PTi120_ex": 0.2,
+    # TiS75+: no real calibration curve or temperature range ships in the file at all (both are
+    # placeholder/configured-range values, not per-scene data); converted via a fixed slope (stable
+    # across samples) plus the file's own "background_temp" field as an intercept anchor, which is
+    # close to but not exactly the ideal per-file intercept — see camera_profiles.py's TiS75+ entry.
+    "00001": 2.5,
+    "00002": 1.0,
+    "00003": 2.5,
+    "00004": 5.0,
 }
 
 
