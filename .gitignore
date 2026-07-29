@@ -7,6 +7,9 @@ __pycache__/
 *.so
 
 # Distribution / packaging
+.pypirc
+is2_inspect_report.txt
+cal_debug.txt
 .Python
 build/
 develop-eggs/
@@ -142,6 +145,7 @@ temp_*/
 # Data files
 #*.IS2
 *.IS3
+*.mat
 #*.txt
 *.png
 *.jpg
@@ -160,5 +164,4 @@ temp_*/
 .DS_Store
 Thumbs.db
 
-# Security - Sensitive files
-publish_to_pypi.py
+CLAUDE.md

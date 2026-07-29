@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fluke-thermal-reader"
-version = "0.2.0"
-description = "Python library for reading Fluke thermal imaging files (.is2; .is3 planned)"
+version = "0.3.0"
+description = "Python library for reading Fluke thermal imaging files (.is2 full support; .is3 video container/metadata, thermal codec not yet decoded)"
 readme = "README.md"
 requires-python = ">=3.8"
 authors = [
@@ -49,6 +49,9 @@ Homepage = "https://github.com/LoriGH25/FlukeReader_Python"
 Repository = "https://github.com/LoriGH25/FlukeReader_Python"
 Issues = "https://github.com/LoriGH25/FlukeReader_Python/issues"
 
+[project.scripts]
+fluke_thermal_reader = "fluke_thermal_reader.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["fluke_thermal_reader*"]
@@ -62,3 +65,8 @@ python_version = "3.8"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_functions = ["test_*"]
