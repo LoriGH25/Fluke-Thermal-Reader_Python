@@ -1,8 +1,9 @@
 """Read Fluke .is2 thermal files; returns dict with data (numpy °C), size, metadata, paths."""
 
-from typing import Union, List, Dict, Any
+from typing import Union, List, Dict, Any, Optional
 from pathlib import Path
 from .parsers import IS2Parser
+from .is3_parser import IS3Parser
 
 
 def read_is2(file_path: Union[str, Path]) -> Dict[str, Any]:
@@ -23,9 +24,24 @@ def read_is2(file_path: Union[str, Path]) -> Dict[str, Any]:
         )
 
 
-def read_is3(file_path: Union[str, Path]) -> Dict[str, Any]:
-    """Not implemented."""
-    raise NotImplementedError(".is3 support not implemented")
+def read_is3(file_path: Union[str, Path], output_dir: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+    """Read .is3 video file; extracts the visible-light H.264 track (written next to the
+    source file, or to output_dir if given) and camera/calibration metadata. Does NOT
+    decode the thermal video track: it uses an undocumented, proprietary codec
+    ('V_FLUKE/HUFF') with no known public specification. See result['thermal_status']
+    and docs/is3_video_codec_notes.md."""
+    file_path = Path(file_path)
+
+    if not file_path.exists():
+        raise FileNotFoundError(f"File not found: {file_path}")
+
+    if file_path.suffix.lower() != ".is3":
+        raise ValueError(
+            f"Unsupported file format: {file_path.suffix.lower()}. Supported formats: .is3"
+        )
+
+    parser = IS3Parser()
+    return parser.parse(str(file_path), output_dir=str(output_dir) if output_dir else None)
 
 
 class FlukeReader:

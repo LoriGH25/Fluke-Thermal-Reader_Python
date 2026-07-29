@@ -22,6 +22,12 @@ def counts_to_temperature_linear(counts: np.ndarray, *, count_min=None, count_ma
     return T_min + (counts.astype(np.float64) - count_min) / (count_max - count_min) * (T_max - T_min)
 
 
+def counts_to_temperature_fixed_scale(counts: np.ndarray, slope: float, intercept: float) -> np.ndarray:
+    """Apply a fixed per-model count->°C scale (T = count * slope + intercept), for models with no
+    embedded calibration curve or temperature range (see camera_profiles.KEY_FIXED_LINEAR_SCALE)."""
+    return np.asarray(counts, dtype=np.float64) * slope + intercept
+
+
 def calc_equation(z, x):
     """Polynomial: sum of z[i] * x^(len(z)-1-i). Used for calibration curve."""
     k = range(0, len(z))

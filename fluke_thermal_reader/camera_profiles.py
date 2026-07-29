@@ -77,6 +77,20 @@ KEY_CALIBRATION = "calibration"
 KEY_ACCEPT_PLACEHOLDER_CAL = "accept_placeholder_cal"
 KEY_PAYLOAD_SIZES_ORDER = "payload_sizes_order"
 
+# How CalTempDataRex.gpbenc encodes the thermal frame. Default (unset): raw uint16 blob, found either
+# by an exact length-delimited byte-length match or, failing that, by reading the file's trailing bytes
+# (both empirically required by different models — see _read_ir_data_from_caltempdatarex). Some models
+# (e.g. PTi120) instead encode it as a real protobuf message with an unpacked repeated varint field;
+# set this to "varint_protobuf" for those so the parser knows to try that specific strategy.
+KEY_CALTEMPDATAREX_FORMAT = "caltempdatarex_format"
+
+# (slope, intercept) for a fixed linear count->Celsius scale (T = count * slope + intercept), used only
+# when no calibration LUT and no real per-file temperature range is available (see
+# _read_ir_data_from_caltempdatarex). Unlike the generic bg±20/35°C fallback window, this is a specific
+# per-model constant — set it only when empirically fit against a real reference export (see the
+# comment on the model's profile entry for provenance/confidence).
+KEY_FIXED_LINEAR_SCALE = "fixed_linear_scale"
+
 # -----------------------------------------------------------------------------
 # Metadata and dimensions
 # -----------------------------------------------------------------------------
@@ -150,6 +164,43 @@ CAMERA_PROFILES: Dict[str, Dict[str, Any]] = {
         KEY_METADATA_SOURCE: "metadata.json",
         KEY_DIMENSIONS_FROM: "fixed",
         KEY_PAYLOAD_SIZES_ORDER: [(384, 288)],
+    },
+    "PTi120": {
+        KEY_CANONICAL_NAME: "PTi120",
+        KEY_THERMAL_FILE: "CalTempDataRex.gpbenc",
+        KEY_CALIBRATION_FILE: "CalibrationData.gpbenc",
+        KEY_CAMERA_INFO_FILE: "CameraInfo.gpbenc",
+        KEY_METADATA_FILE: "metadata.json",
+        KEY_IR_IMAGE_INFO_FILE: "Images/Main/IRImageInfo.gpbenc",
+        KEY_CAMERA_INFO_LAYOUT: None,
+        KEY_CAMERA_INFO_ENCODING: "binary",
+        KEY_CAMERA_INFO_MIN_BYTES: 0,
+        KEY_MODEL_FALLBACK_FROM_PROFILE: True,
+        # IRImageInfo.gpbenc is a real protobuf message here (unlike the fixed byte layout used by the
+        # classic Ti300/Ti480P format); no fixed offsets have been confirmed for it yet, so leave the
+        # layout unset rather than guess — see KEY_IR_IMAGE_INFO_LAYOUT handling in _read_ir_image_info.
+        KEY_IR_IMAGE_INFO_LAYOUT: None,
+        KEY_IR_IMAGE_INFO_MIN_BYTES: 0,
+        # CalTempDataRex.gpbenc here is a real protobuf message with the frame stored as an unpacked
+        # repeated varint field, not a raw uint16 blob (see _extract_thermal_varint_protobuf).
+        KEY_THERMAL_SOURCE: "CalTempDataRex.gpbenc",
+        KEY_CALTEMPDATAREX_FORMAT: "varint_protobuf",
+        KEY_THERMAL_DIMENSIONS: (120, 90),
+        KEY_IR_DATA_OFFSET: "width",
+        KEY_CALIBRATION: "placeholder",
+        KEY_ACCEPT_PLACEHOLDER_CAL: True,
+        KEY_METADATA_SOURCE: "metadata.json",
+        KEY_DIMENSIONS_FROM: "fixed",
+        KEY_PAYLOAD_SIZES_ORDER: [(120, 90)],
+        # PTi120 ships no real calibration curve and no per-file temperature range (both are
+        # placeholder sentinels), so there's nothing in the file to derive a count->°C scale from.
+        # This (slope, intercept) was fit against one SmartView-exported reference image (raw counts
+        # vs. true temperature, r=0.9996, ~0.07°C mean residual) — a large improvement over the
+        # generic background±20/35°C fallback window (~11°C mean error on that same reference), but
+        # it is a single-sample fit, not derived from anything in the file itself. If you find it's
+        # off on a different PTi120 unit or scene, that's expected — please share a reference export
+        # (SmartView "all temperatures" .txt) so this can be refit or made per-file.
+        KEY_FIXED_LINEAR_SCALE: (0.025110984733389293, 21.158826004547564),
     },
     "Ti480P": _profile_ir_data("Ti480P", 640, 480),
     "Ti300": _profile_ir_data("Ti300", 320, 240),
