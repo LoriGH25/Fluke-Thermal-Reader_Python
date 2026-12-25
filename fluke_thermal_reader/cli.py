@@ -1,135 +1,78 @@
-"""Command-line interface for FlukeReader."""
+"""Command-line interface: ``fluke_thermal_reader FILE [--export-csv OUT]``."""
 
 import argparse
 import sys
+import zlib
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+from zipfile import BadZipFile
+
 import numpy as np
-from .reader import FlukeReader
+
+from . import __version__, read_is2, read_is3
 
 
-def main():
-    """Main entry point for the CLI."""
+def _time(moment: Optional[datetime]) -> str:
+    return moment.isoformat(" ", "milliseconds") if moment else "unknown"
+
+
+def _describe(data: dict[str, Any]) -> list[str]:
+    lines = [f"File: {data['FileName']}"]
+    camera = " ".join(filter(None, (data.get("CameraManufacturer"), data.get("CameraModel"))))
+    lines.append(f"Camera: {camera or 'unknown'} (serial {data.get('CameraSerial') or 'unknown'})")
+    if data.get("data") is None:  # .is3
+        rate = data["FrameRate"]
+        lines += [
+            f"Recorded: {_time(data['StartDateTime'])} to {_time(data['EndDateTime'])}",
+            f"Duration: {data['Duration']} s, {data['FrameCount']} frames"
+            + (f", {rate:.2f} frames/s by the camera's clock" if rate else ""),
+            f"Visible-light video: {data.get('VisibleSize')} -> {data['visible_video_path']}",
+            f"Thermal frames: {data.get('size')}, emissivity {data['Emissivity']:.3g} "
+            "(read them with read_is3_frames)",
+        ]
+        if data["AudioCodecID"]:
+            lines.append(f"Audio: {data['AudioCodecID']} -> {data['audio_path'] or 'not written'}")
+    else:
+        width, height = data["size"]
+        lines += [
+            f"Captured: {_time(data['CaptureDateTime'])}",
+            f"Size: {width} x {height}",
+            f"Emissivity: {data['Emissivity']:.3g}, transmission: {data['Transmission']:.3g}, "
+            f"background: {data['BackgroundTemp']:.1f} °C",
+            f"Temperature: min {data['MinTemp']:.1f} °C, max {data['MaxTemp']:.1f} °C, "
+            f"average {data['AvgTemp']:.1f} °C, center {data['CenterTemp']:.1f} °C",
+        ]
+    return lines
+
+
+def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Fluke thermal file reader (.is2 and .is3)"
+        prog="fluke_thermal_reader",
+        description="Read Fluke thermal files (.is2 images, .is3 videos).",
     )
-
+    parser.add_argument("file", type=Path, help="path to a .is2 or .is3 file")
     parser.add_argument(
-        "file_path",
-        help="Path to the thermal file to read"
+        "--export-csv", type=Path, metavar="OUT", help="write the .is2 temperature grid (°C) as CSV"
     )
-
-    parser.add_argument(
-        "--info",
-        action="store_true",
-        help="Show thermographic data information"
-    )
-
-    parser.add_argument(
-        "--export-csv",
-        type=str,
-        help="Export temperature data to CSV file"
-    )
-
-    parser.add_argument(
-        "--stats",
-        action="store_true",
-        help="Show temperature statistics"
-    )
-
-    args = parser.parse_args()
+    parser.add_argument("--version", action="version", version=__version__)
+    # Accepted for backward compatibility: everything they used to select is always printed.
+    parser.add_argument("--info", "--stats", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
 
     try:
-        reader = FlukeReader()
-        data = reader.read_file(args.file_path)
-        is_video = data.get("data") is None and "thermal_status" in data
-
-        if args.info:
-            print_video_info(data) if is_video else print_info(data)
-
-        if args.stats:
-            if is_video:
-                print("Temperature statistics are not available for .is3 files:")
-                print(f"  {data['thermal_status']}")
-            else:
-                print_stats(data)
-
+        data = (read_is3 if args.file.suffix.lower() == ".is3" else read_is2)(args.file)
+        print("\n".join(_describe(data)))
         if args.export_csv:
-            if is_video:
-                print("Cannot export temperature data: " + data["thermal_status"], file=sys.stderr)
-                sys.exit(1)
-            export_to_csv(data, args.export_csv)
-            print(f"Data exported to: {args.export_csv}")
-
-        if not any([args.info, args.stats, args.export_csv]):
-            if is_video:
-                print_video_info(data)
-            else:
-                thermal_data = data["data"]
-                print(f"File loaded successfully: {args.file_path}")
-                print(f"Image size: {tuple(data.get('size', thermal_data.shape[::-1]))}")
-                print(f"Average temperature: {float(np.nanmean(thermal_data)):.2f}°C")
-
-    except Exception as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
-
-
-def print_info(data):
-    """Print thermographic data information."""
-    print("\n=== THERMOGRAPHIC INFORMATION ===")
-    print(f"Camera model: {data.get('CameraModel', 'Unknown')}")
-    if data.get("CameraSerial"):
-        print(f"Serial: {data['CameraSerial']}")
-    print(f"Image size: {tuple(data.get('size', ()))}")
-    print(f"Capture date: {data.get('CaptureDateTime') or 'N/A'}")
-    print(f"Emissivity: {data.get('Emissivity')}")
-    print(f"Transmission: {data.get('Transmission')}")
-    print(f"Background temperature: {data.get('BackgroundTemp')}°C")
-
-
-def print_video_info(data):
-    """Print .is3 video information."""
-    print("\n=== THERMAL VIDEO INFORMATION ===")
-    print(f"Camera model: {data.get('CameraModel', 'Unknown')}")
-    print(f"Duration: {data.get('Duration')}s")
-    print(f"Frame count: {data.get('FrameCount')}")
-    print(f"Visible-light video size: {tuple(data.get('VisibleSize', ()))}")
-    print(f"Thermal track size: {tuple(data.get('size', ()))}")
-    if data.get("visible_video_path"):
-        print(f"Visible-light video extracted to: {data['visible_video_path']}")
-    print(f"Thermal data: {data.get('thermal_status')}")
-
-
-def print_stats(data):
-    """Print temperature statistics."""
-    thermal_data = data["data"]
-    temp_min = float(np.nanmin(thermal_data))
-    temp_max = float(np.nanmax(thermal_data))
-    temp_avg = float(np.nanmean(thermal_data))
-
-    print("\n=== TEMPERATURE STATISTICS ===")
-    print(f"Minimum temperature: {temp_min:.2f}°C")
-    print(f"Maximum temperature: {temp_max:.2f}°C")
-    print(f"Average temperature: {temp_avg:.2f}°C")
-    print(f"Temperature range: {temp_max - temp_min:.2f}°C")
-
-
-def export_to_csv(data, output_path):
-    """Export temperature data to CSV format."""
-    import csv
-
-    thermal_data = data["data"]
-
-    with open(output_path, "w", newline="") as csvfile:
-        writer = csv.writer(csvfile)
-
-        # Header
-        writer.writerow(["X", "Y", "Temperature_C"])
-
-        # Data
-        for y in range(thermal_data.shape[0]):
-            for x in range(thermal_data.shape[1]):
-                writer.writerow([x, y, thermal_data[y, x]])
+            if data.get("data") is None:
+                raise ValueError("Only .is2 images can be exported (videos: use read_is3_frames).")
+            np.savetxt(args.export_csv, data["data"], fmt="%.2f", delimiter=",")
+            print(f"Temperatures written to {args.export_csv}")
+    except (OSError, ValueError, BadZipFile, zlib.error) as error:  # the last two: damaged .is2
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

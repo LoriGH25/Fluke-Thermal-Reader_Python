@@ -1,45 +1,29 @@
-"""
-Fluke Thermal Reader - Python library for reading Fluke thermal files.
+"""Read Fluke thermal imaging files.
 
-.is2 (still images) is fully supported. .is3 (video) is partially supported:
-the visible-light H.264 track and camera/calibration metadata are extracted,
-but the thermal video track uses an undocumented, proprietary codec
-('V_FLUKE/HUFF') that has not been reverse-engineered yet — see
-docs/is3_video_codec_notes.md and read_is3()'s docstring.
+``read_is2`` decodes ``.is2`` still images into a temperature array (°C) plus metadata.
+``read_is3`` extracts the visible-light track, the audio and the metadata of ``.is3`` videos,
+``read_is3_frames`` decodes their thermal frames into temperature arrays, one at a time, and
+``read_is3_frame_info`` tells when each frame was recorded and in which measurement range.
 
-This library allows you to read and analyze thermal files generated
-by Fluke measurement devices.
+    from fluke_thermal_reader import read_is2, read_is3_frames
 
-Package name: fluke-thermal-reader
-Module name: fluke_thermal_reader
+    image = read_is2("thermal_image.is2")
+    image["data"]  # 2D numpy array, °C
 
-Main usage:
-    import fluke_thermal_reader
-
-    # Load a thermal .is2 file
-    data = fluke_thermal_reader.read_is2("thermal_image.is2")
-
-    # Access the data
-    temperature_data = data['data']
-
-    # Load a .is3 video (visible-light track + metadata only, see above)
-    video = fluke_thermal_reader.read_is3("thermal_video.is3")
+    for frame in read_is3_frames("thermal_video.is3"):
+        frame.max()  # same kind of array, one per video frame
 """
 
-__version__ = "0.3.0"
-__author__ = "Lorenzo Ghidini"
-__email__ = "lorigh46@gmail.com"
+from .is2 import UnsupportedCameraError, read_is2
+from .is3 import read_is3, read_is3_frame_info, read_is3_frames
 
-from .reader import read_is2, read_is3, FlukeReader
-from .parsers import IS2Parser
-from .is3_parser import IS3Parser
-from .camera_profiles import UnsupportedCameraError
+__version__ = "0.4.0"
 
 __all__ = [
     "read_is2",
     "read_is3",
-    "FlukeReader",
-    "IS2Parser",
-    "IS3Parser",
+    "read_is3_frames",
+    "read_is3_frame_info",
     "UnsupportedCameraError",
+    "__version__",
 ]
