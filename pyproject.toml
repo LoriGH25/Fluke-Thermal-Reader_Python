@@ -1,72 +1,62 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "fluke-thermal-reader"
-version = "0.3.0"
-description = "Python library for reading Fluke thermal imaging files (.is2 full support; .is3 video container/metadata, thermal codec not yet decoded)"
+dynamic = ["version"]
+description = "Read Fluke thermal camera files: .is2 images and .is3 videos as temperature arrays"
 readme = "README.md"
-requires-python = ">=3.8"
-authors = [
-    {name = "Lorenzo Ghidini", email = "lorigh46@gmail.com"}
-]
-keywords = ["fluke", "thermal", "thermography", "is2", "is3", "temperature"]
-license = {text = "MIT"}
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Lorenzo Ghidini", email = "lorigh46@gmail.com" }]
+keywords = ["fluke", "thermal", "thermography", "infrared", "is2", "is3", "temperature"]
 classifiers = [
-    "License :: OSI Approved :: MIT License",
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3 :: Only",
     "Topic :: Scientific/Engineering :: Physics",
     "Topic :: Scientific/Engineering :: Image Processing",
+    "Typing :: Typed",
 ]
-dependencies = [
-    "numpy>=1.20.0",
-]
+dependencies = ["numpy>=1.20"]
 
 [project.optional-dependencies]
-dev = [
-    "pytest>=6.0",
-    "pytest-cov",
-    "black",
-    "flake8",
-    "mypy",
-]
-docs = [
-    "sphinx",
-    "sphinx-rtd-theme",
-]
+dev = ["pytest", "ruff", "mypy", "build", "twine"]
 
 [project.urls]
-Homepage = "https://github.com/LoriGH25/FlukeReader_Python"
-Repository = "https://github.com/LoriGH25/FlukeReader_Python"
-Issues = "https://github.com/LoriGH25/FlukeReader_Python/issues"
+Homepage = "https://github.com/LoriGH25/Fluke-Thermal-Reader_Python"
+Issues = "https://github.com/LoriGH25/Fluke-Thermal-Reader_Python/issues"
+Changelog = "https://github.com/LoriGH25/Fluke-Thermal-Reader_Python/blob/main/CHANGELOG.md"
 
 [project.scripts]
 fluke_thermal_reader = "fluke_thermal_reader.cli:main"
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["fluke_thermal_reader*"]
+[tool.setuptools]
+packages = ["fluke_thermal_reader"]
 
-[tool.black]
-line-length = 88
-target-version = ['py38']
-
-[tool.mypy]
-python_version = "3.8"
-warn_return_any = true
-warn_unused_configs = true
-disallow_untyped_defs = true
+[tool.setuptools.dynamic]
+version = { attr = "fluke_thermal_reader.__version__" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-python_files = ["test_*.py"]
-python_functions = ["test_*"]
+filterwarnings = [
+    "error",
+    # pytest's own deprecations come from whatever plugins happen to be installed: show them,
+    # do not let them stop the run before it starts.
+    "default::pytest.PytestDeprecationWarning",
+]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.mypy]
+files = ["fluke_thermal_reader"]
+disallow_untyped_defs = true
+warn_unused_ignores = true

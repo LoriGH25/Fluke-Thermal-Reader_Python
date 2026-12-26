@@ -1,6 +1,3 @@
-include README.md
-include LICENSE
-include requirements.txt
-include basic_usage_example.py
+include CHANGELOG.md
 recursive-include docs *.md
-recursive-include tests *.py
+recursive-include examples *.py
