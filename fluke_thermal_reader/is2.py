@@ -50,7 +50,8 @@ class UnsupportedCameraError(ValueError):
     def __init__(self, message: str) -> None:
         super().__init__(
             f"{message} Please open an issue with a sample file at "
-            "https://github.com/LoriGH25/FlukeReader_Python/issues so support can be added."
+            "https://github.com/LoriGH25/Fluke-Thermal-Reader_Python/issues "
+            "so support can be added."
         )
 
 

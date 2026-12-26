@@ -28,9 +28,9 @@ dependencies = ["numpy>=1.20"]
 dev = ["pytest", "ruff", "mypy", "build", "twine"]
 
 [project.urls]
-Homepage = "https://github.com/LoriGH25/FlukeReader_Python"
-Issues = "https://github.com/LoriGH25/FlukeReader_Python/issues"
-Changelog = "https://github.com/LoriGH25/FlukeReader_Python/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/LoriGH25/Fluke-Thermal-Reader_Python"
+Issues = "https://github.com/LoriGH25/Fluke-Thermal-Reader_Python/issues"
+Changelog = "https://github.com/LoriGH25/Fluke-Thermal-Reader_Python/blob/main/CHANGELOG.md"
 
 [project.scripts]
 fluke_thermal_reader = "fluke_thermal_reader.cli:main"

@@ -14,7 +14,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   time, range, colour scale). Worked out on one Ti480P video, then run over 113 videos of
   two cameras (a Ti480P and a Ti300).
 
-The repo is public (github.com/LoriGH25/FlukeReader_Python) and intended to be useful to other Fluke camera owners, so all code, comments, docstrings, and commit messages must be in **English** even though the maintainer communicates in Italian.
+The repo is public (github.com/LoriGH25/Fluke-Thermal-Reader_Python) and intended to be useful to other Fluke camera owners, so all code, comments, docstrings, and commit messages must be in **English** even though the maintainer communicates in Italian.
 
 Do not push to GitHub — the user pushes manually.
 

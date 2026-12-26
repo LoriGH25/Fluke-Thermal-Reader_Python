@@ -41,7 +41,7 @@ plt.colorbar(label="Temperature (°C)")
 plt.show()
 ```
 
-[`examples/plot_is2.py`](https://github.com/LoriGH25/FlukeReader_Python/blob/main/examples/plot_is2.py) is a slightly longer version that also marks the
+[`examples/plot_is2.py`](https://github.com/LoriGH25/Fluke-Thermal-Reader_Python/blob/main/examples/plot_is2.py) is a slightly longer version that also marks the
 coldest and hottest pixels.
 
 ## What `read_is2` returns
@@ -129,7 +129,7 @@ How far to trust it:
   with per-frame temperature exports: 311,945 of 317,204 frames agree on every exported pixel
   (within 0.014 °C, or 0.06 °C where the export is rounded to 0.1 °C; 10 to 600 °C, every
   measurement range of both cameras). On the others it is the export that is wrong; the
-  [codec notes](https://github.com/LoriGH25/FlukeReader_Python/blob/main/docs/is3_video_codec_notes.md) show why. One known
+  [codec notes](https://github.com/LoriGH25/Fluke-Thermal-Reader_Python/blob/main/docs/is3_video_codec_notes.md) show why. One known
   difference: in the low range of the Ti300 those exports stop at 85 °C, while the file gives
   90 °C as the limit and this library follows the file, so a pixel between 85 and 90 °C reads
   higher here (it happens for up to 25 seconds before the camera changes range). Videos from
@@ -258,7 +258,7 @@ real time.
   track). Frame `i` of the visible track goes with frame `i` of the thermal one.
 
 Fluke does not document the thermal codec (`V_FLUKE/HUFF`).
-[`docs/is3_video_codec_notes.md`](https://github.com/LoriGH25/FlukeReader_Python/blob/main/docs/is3_video_codec_notes.md)
+[`docs/is3_video_codec_notes.md`](https://github.com/LoriGH25/Fluke-Thermal-Reader_Python/blob/main/docs/is3_video_codec_notes.md)
 describes it as worked out from one Ti480P video and checked on 113 videos of two cameras,
 that one included.
 A video this library cannot decode raises an error rather than returning wrong temperatures;
@@ -293,7 +293,7 @@ holding the frames as `T_matrix` (`uint16`, frames x height x width, scaled line
 the root attributes `Tmin` and `Tmax`, in °C); comparing with it needs `h5py`
 (`pip install h5py`), and is skipped without.
 
-[`docs/is2_format.md`](https://github.com/LoriGH25/FlukeReader_Python/blob/main/docs/is2_format.md) describes the file format as far as it is understood.
+[`docs/is2_format.md`](https://github.com/LoriGH25/Fluke-Thermal-Reader_Python/blob/main/docs/is2_format.md) describes the file format as far as it is understood.
 
 To release: set `__version__` in `fluke_thermal_reader/__init__.py`, add a `CHANGELOG.md`
 entry, empty `dist/`, then
@@ -306,6 +306,6 @@ twine upload dist/*
 
 ## License
 
-MIT, see [LICENSE](https://github.com/LoriGH25/FlukeReader_Python/blob/main/LICENSE). Changes are listed in [CHANGELOG.md](https://github.com/LoriGH25/FlukeReader_Python/blob/main/CHANGELOG.md).
+MIT, see [LICENSE](https://github.com/LoriGH25/Fluke-Thermal-Reader_Python/blob/main/LICENSE). Changes are listed in [CHANGELOG.md](https://github.com/LoriGH25/Fluke-Thermal-Reader_Python/blob/main/CHANGELOG.md).
 
 This project is not affiliated with Fluke Corporation.
