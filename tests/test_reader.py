@@ -1,8 +1,9 @@
 """Tests for fluke_thermal_reader.
 
-The synthetic tests build tiny .is2 archives in memory, so they run anywhere (including CI).
-The regression tests compare real sample files against per-pixel SmartView exports; the
-samples are not distributed with the repository, so those tests skip when they are absent.
+The synthetic tests build tiny .is2 archives and .is3 videos in a temporary folder, so they run
+anywhere (including CI). The regression tests compare real sample files against reference
+exports (SmartView's per-pixel export for a still, a per-frame .mat for a video); the samples
+are not distributed with the repository, so those tests skip when they are absent.
 """
 
 import struct
@@ -16,6 +17,7 @@ import pytest
 
 from fluke_thermal_reader import (
     UnsupportedCameraError,
+    _huff,
     is2,
     is3,
     read_is2,
@@ -23,10 +25,10 @@ from fluke_thermal_reader import (
     read_is3_frame_info,
     read_is3_frames,
 )
+from fluke_thermal_reader._huff import decode_frame
 from fluke_thermal_reader._protobuf import parse, signed, varint_fields, zigzag
 from fluke_thermal_reader.cli import main
 from fluke_thermal_reader.is2 import _REX_CONVERTERS, frame_header
-from fluke_thermal_reader.is3 import _decode_frame
 
 # --- minimal protobuf writer ----------------------------------------------------------
 
@@ -64,6 +66,9 @@ def test_protobuf_reader_round_trip():
     assert parse(message[4][0]) == {1: [7]}
     assert parse(b"\x08" + b"\xff" * 9 + b"\x01") == {1: [2**64 - 1]}  # the longest varint
     assert parse(b"\x08" + b"\xff" * 10 + b"\x01") == {}  # a longer one is not protobuf
+    # A fixed64 is read as a double, and the field after it is found: 8 bytes were taken.
+    assert parse(b"\x09" + struct.pack("<d", 2.5) + b"\x10\x07") == {1: [2.5], 2: [7]}
+    assert parse(b"\x08\x01\x0b\x08\x02") == {1: [1]}  # reading ends at a wire type not handled
     # Sizes, coordinates and dates are stored as sint: 640 is the varint 1280, "not set" is 1.
     assert [zigzag(value) for value in (0, 1, 2, 3, 4, 1280)] == [0, -1, 1, -2, 2, 640]
 
@@ -81,7 +86,7 @@ def test_varint_fields_matches_scalar_decoder():
 
 WIDTH, HEIGHT = 8, 6
 # (t_low, t_high, c, b, a) with counts = a*T^2 + b*T + c: increasing, continuous at 100 °C,
-# and starting with the all-zero placeholder segment real files have.
+# and starting with the flat placeholder segment real files have (three coefficients of 1e-9).
 LOW_RANGE = [
     (-273.1, -50.0, 1e-9, 1e-9, 1e-9),
     (-50.0, 100.0, 3000.0, 50.0, 0.25),
@@ -173,6 +178,12 @@ def _classic_is2(
     return path
 
 
+def _counts_of(path):
+    """The counts of the pixels of a file that `_classic_is2` wrote."""
+    with zipfile.ZipFile(path) as archive:
+        return np.frombuffer(archive.read("Images/Main/IR.data"), "<u2")[WIDTH:].astype(int)
+
+
 TEMPERATURES = np.linspace(-20.0, 390.0, WIDTH * HEIGHT)
 BOTH_RANGES = [(0, 410.0, LOW_RANGE), (4, 660.0, HIGH_RANGE)]
 
@@ -185,6 +196,7 @@ def test_classic_file_round_trips_temperatures(tmp_path):
     )
     image = read_is2(path)
     assert image["size"] == [WIDTH, HEIGHT] and image["data"].shape == (HEIGHT, WIDTH)
+    assert image["data"].dtype == np.float64
     # Counts are rounded to integers: 1 count is at most 1/(0.268 * 40) °C here.
     np.testing.assert_allclose(image["data"].ravel(), TEMPERATURES, atol=0.1)
     assert (
@@ -200,8 +212,17 @@ def test_classic_file_round_trips_temperatures(tmp_path):
         "E1",
     )
     assert image["Title"] == "weld" and image["CaptureDateTime"] is None
+    assert (image["FileName"], image["CameraManufacturer"]) == ("A.IS2", "Fluke")
     assert image["photo"] == b"the larger photo" and image["thumbnail"] == b"thumb"
     assert image["AvgTemp"] == image["data"].mean()
+
+
+def test_conversion_goes_by_whole_counts(tmp_path):
+    # The counts of the background (338.4 here) and those of the object are whole numbers, as in
+    # SmartView. This curve is a line, so the temperatures can be told to the last digit.
+    path = _classic_is2(tmp_path / "a.is2", TEMPERATURES, HIGH_RANGE, 0.3, background=22.1)
+    objects = np.round((_counts_of(path) - (1 - 0.3) * 338) / 0.3)
+    np.testing.assert_allclose(read_is2(path)["data"].ravel(), (objects - 250) / 4, atol=1e-9)
 
 
 @pytest.mark.parametrize("index, segments", [(0, LOW_RANGE), (4, HIGH_RANGE)])
@@ -216,6 +237,29 @@ def test_measurement_range_is_selected_from_frame_header(tmp_path, index, segmen
     assert image["MeasurementRange"] == [-20.0, limit - 10.0]
 
 
+def test_ir_data_with_a_byte_too_many_or_a_header_that_runs_on(tmp_path):
+    path = _classic_is2(
+        tmp_path / "a.is2", TEMPERATURES, LOW_RANGE, 0.9, 22.0, flags=511, ranges=BOTH_RANGES
+    )
+    expected = read_is2(path)["data"]
+    with zipfile.ZipFile(path) as archive:
+        members = {name: archive.read(name) for name in archive.namelist()}
+    # A header ends in its row: a message that goes on into the counts is none, and the range is
+    # then guessed (from a colour scale that this file does not have).
+    row = _message((1, _message((1, 0), (2, 511), (30, b"\x01" * 12))))
+    assert len(row) > 2 * WIDTH
+    ir_data = members["Images/Main/IR.data"]
+    for changed, refused in [(ir_data + b"\x00", False), (row + ir_data[len(row) :], True)]:
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, content in {**members, "Images/Main/IR.data": changed}.items():
+                archive.writestr(name, content)
+        if refused:
+            with pytest.raises(UnsupportedCameraError, match="measurement range"):
+                read_is2(path)
+        else:
+            assert np.array_equal(read_is2(path)["data"], expected)
+
+
 def test_measurement_range_falls_back_to_display_range(tmp_path):
     kwargs = dict(emissivity=0.9, background=22.0, ranges=BOTH_RANGES)
     path = _classic_is2(
@@ -227,6 +271,12 @@ def test_measurement_range_falls_back_to_display_range(tmp_path):
     assert image["RangeLimits"] == [-30.0, 660.0]
     with pytest.raises(UnsupportedCameraError, match="measurement range"):
         read_is2(_classic_is2(tmp_path / "b.is2", TEMPERATURES, HIGH_RANGE, **kwargs))
+    # A colour scale that is not set (see display_settings) is nothing to guess from.
+    unset = _classic_is2(
+        tmp_path / "c.is2", TEMPERATURES, HIGH_RANGE, display=(-273.15, 390.0), **kwargs
+    )
+    with pytest.raises(UnsupportedCameraError, match="measurement range"):
+        read_is2(unset)
 
 
 def test_temperatures_are_clamped_to_the_range_limits(tmp_path):
@@ -238,7 +288,10 @@ def test_temperatures_are_clamped_to_the_range_limits(tmp_path):
     image = read_is2(path)
     assert image["MaxTemp"] == 350.0 and image["data"].ravel()[:2].tolist() == [-30.0, -30.0]
     assert image["RangeLimits"] == [-30.0, 350.0] and image["MeasurementRange"] == [-20.0, 340.0]
-    # A range that does not say what it is calibrated for still has its limits.
+
+
+def test_range_that_does_not_say_what_it_is_calibrated_for(tmp_path):
+    # It still has its limits.
     curve = ((9, _message(*enumerate(segment, 1))) for segment in LOW_RANGE)
     bare = _message((3, _message((1, 0), (5, -30.0), (6, 410.0), *curve)))
     members = {"CalibrationData.gpbenc": bare}
@@ -255,10 +308,8 @@ def test_conversion_once_per_count_value_gives_the_same_numbers(tmp_path):
     images = []
     for name, scene in (("near.is2", near), ("far.is2", far)):
         path = _classic_is2(tmp_path / name, scene, LOW_RANGE, 0.9, 22.0)
-        with zipfile.ZipFile(path) as archive:
-            counts = np.frombuffer(archive.read("Images/Main/IR.data"), "<u2")[WIDTH:]
-        span = int(counts.max()) - int(counts.min())
-        assert (span < counts.size) == (name == "near.is2")
+        counts = _counts_of(path)
+        assert (counts.max() - counts.min() < counts.size) == (name == "near.is2")
         images.append(read_is2(path)["data"].ravel())
     assert np.array_equal(images[0][1:-1], images[1][1:-1])
     np.testing.assert_allclose(images[0], near, atol=0.02)
@@ -286,6 +337,7 @@ def test_rex_file_decodes_signed_pixels(tmp_path):
     pixels = np.arange(WIDTH * HEIGHT) - 10  # includes -1, which is a regular value
     image = read_is2(_rex_is2(tmp_path / "a.is2", "PTi120", pixels))
     np.testing.assert_allclose(image["data"].ravel(), 21.10 + 0.02534 * pixels)
+    assert image["data"].dtype == np.float64
     assert image["Emissivity"] == 0.85 and image["PaletteColors"] is None
     # These files have no measurement ranges and no header row; they hold their palette, as
     # 0xAARRGGBB in signed 64-bit numbers.
@@ -304,6 +356,7 @@ def test_tis75_looks_pixels_up_in_the_lut(tmp_path):
     expected = -15.0 + 0.2 * pixels  # pixel 0 is entry 175 - 50
     expected[[0, -1]] = -40.0, 59.8
     np.testing.assert_allclose(image["data"].ravel(), expected)
+    assert image["data"].dtype == np.float64
 
 
 def test_unsupported_files_raise(tmp_path):
@@ -328,6 +381,37 @@ def test_unsupported_files_raise(tmp_path):
     (tmp_path / "cut.is3").write_bytes(b"\x1a\x45\xdf\xa3\x88abc")  # 8 bytes declared, 3 present
     with pytest.raises(ValueError, match="past the end"):
         read_is3(tmp_path / "cut.is3")
+
+
+def test_image_size_is_worked_out_when_camera_info_has_none():
+    # The detectors seen, with and without a header row; then a payload that is not 4:3.
+    for width, height, header_rows in ((320, 240, 1), (640, 480, 1), (384, 288, 0), (120, 90, 0)):
+        assert is2._shape((0, 0), width * (height + header_rows), header_rows) == (height, width)
+    with pytest.raises(UnsupportedCameraError, match="image size"):
+        is2._shape((0, 0), 320 * 241 + 2, 1)
+
+
+def test_files_without_what_the_conversion_needs_are_refused(tmp_path):
+    placeholder = [(-1.0, -1.0, -1.0, -1.0, -1.0)]  # CalibrationData of a TiS75+ or PTi120
+    path = _classic_is2(
+        tmp_path / "a.is2", TEMPERATURES, LOW_RANGE, 0.9, 22.0, ranges=[(0, 410.0, placeholder)]
+    )
+    with pytest.raises(UnsupportedCameraError, match="No calibration curve"):
+        read_is2(path)
+    # Nor has a range that holds nothing but the flat segment the real curves start with.
+    with pytest.raises(UnsupportedCameraError, match="No calibration curve"):
+        read_is2(_wide_is2(tmp_path / "flat.is2", ranges=[(0, 410.0, LOW_RANGE[:1])]))
+    pixels = range(WIDTH * HEIGHT)
+    with pytest.raises(UnsupportedCameraError, match="No temperature table"):
+        read_is2(_rex_is2(tmp_path / "b.is2", "TiS75+", pixels))
+    with pytest.raises(UnsupportedCameraError, match="No thermal frame"):
+        read_is2(_rex_is2(tmp_path / "c.is2", "PTi120", ()))
+    rex = _message((4, _message(*((11, p) for p in pixels), (13, 0.0))))
+    with zipfile.ZipFile(tmp_path / "d.is2", "w") as archive:
+        archive.writestr("CameraInfo.gpbenc", _camera_info("PTi120"))
+        archive.writestr("CalTempDataRex.gpbenc", rex)
+    with pytest.raises(UnsupportedCameraError, match=r"No reference temperature \(field 6\.18\)"):
+        read_is2(tmp_path / "d.is2")
 
 
 WIDE = 32  # a header row long enough to say when the frame was taken
@@ -385,17 +469,19 @@ VIDEO_MARKERS = _message(
 )
 
 
+TAKEN = datetime(2026, 12, 18, 10, 50, 20, 135000)  # the camera's clock: in the header row
+SAVED = datetime(2027, 1, 5, 9, 0, 0, 500000)  # the computer's clock: in IRImageInfo
+
+
 def _wide_is2(path, members=(), header=True, ranges=BOTH_RANGES, saved_from_video=True):
     """An .is2 like the ones Fluke's desktop software saves from a frame of a video: every
     member that says something about the picture is there. ``members`` replaces some."""
-    taken = datetime(2026, 12, 18, 10, 50, 20, 135000)  # the camera's clock: in the header row
-    saved = datetime(2027, 1, 5, 9, 0, 0, 500000)  # the computer's clock: in IRImageInfo
-    frame_info = (3, _clock(taken)), (14, _message((6, 1.0), (7, 2.0))), (19, _message((1, 9.0)))
+    frame_info = (3, _clock(TAKEN)), (14, _message((6, 1.0), (7, 2.0))), (19, _message((1, 9.0)))
     ir_data = _ir_data(
         WIDE_TEMPERATURES, LOW_RANGE, 0.9, 22.0, 511 if header else None, 134, frame_info, WIDE
     )
     image_info = _message(
-        (3, _clock(saved)),
+        (3, _clock(SAVED)),
         (10, 0.9),
         (11, 22.0),
         (12, 1.0),
@@ -453,11 +539,10 @@ def _wide_is2(path, members=(), header=True, ranges=BOTH_RANGES, saved_from_vide
 
 
 def test_is2_tells_when_and_how_the_picture_was_taken(tmp_path):
-    taken, saved = datetime(2026, 12, 18, 10, 50, 20, 135000), datetime(2027, 1, 5, 9, 0, 0, 500000)
     image = read_is2(_wide_is2(tmp_path / "a.is2"))
     np.testing.assert_allclose(image["data"].ravel(), WIDE_TEMPERATURES, atol=0.5)
     # The frame's own header says when it was taken and which frame of the video it is.
-    assert (image["CaptureDateTime"], image["SavedDateTime"]) == (taken, saved)
+    assert (image["CaptureDateTime"], image["SavedDateTime"]) == (TAKEN, SAVED)
     assert image["VideoFrameIndex"] == 134
     assert image["CalibrationDate"] == date(2024, 10, 28) and image["FirmwareVersion"] == "6.3.66"
     assert image["MeasurementRange"] == [-20.0, 400.0] and image["RangeLimits"] == [-30.0, 410.0]
@@ -473,6 +558,9 @@ def test_is2_tells_when_and_how_the_picture_was_taken(tmp_path):
         {"category": "__UserEnteredString__", "type": "user", "text": "", "checked": False},
     ]
 
+
+def test_is2_markers(tmp_path):
+    image = read_is2(_wide_is2(tmp_path / "a.is2"))
     markers = image["markers"]
     assert [(marker["role"], marker["shape"]) for marker in markers] == [
         ("center_point", "point"),
@@ -507,20 +595,24 @@ def test_is2_tells_when_and_how_the_picture_was_taken(tmp_path):
         "options": {},
     }
 
+
+def test_is2_capture_time_depends_on_who_wrote_the_still(tmp_path):
     # A still that does not come from a video was never saved by anything but the camera.
     image = read_is2(_wide_is2(tmp_path / "b.is2", saved_from_video=False))
-    assert (image["CaptureDateTime"], image["SavedDateTime"]) == (taken, None)
+    assert (image["CaptureDateTime"], image["SavedDateTime"]) == (TAKEN, None)
     assert image["VideoFrameIndex"] is None
     # Without a header row (a still taken by the camera) IRImageInfo holds the camera's
     # clock and the distance, in millimetres ...
     one_range = dict(header=False, ranges=BOTH_RANGES[:1])
     image = read_is2(_wide_is2(tmp_path / "c.is2", saved_from_video=False, **one_range))
-    assert image["CaptureDateTime"] == saved and image["Distance"] == 0.36428
+    assert image["CaptureDateTime"] == SAVED and image["Distance"] == 0.36428
     # ... but not in a still saved from a video, where it is the computer's.
     image = read_is2(_wide_is2(tmp_path / "d.is2", **one_range))
-    assert (image["CaptureDateTime"], image["SavedDateTime"]) == (None, saved)
+    assert (image["CaptureDateTime"], image["SavedDateTime"]) == (None, SAVED)
     assert image["VideoFrameIndex"] is None
 
+
+def test_is2_fields_that_are_not_set_read_as_none(tmp_path):
     # Fields that are not set: -1 for dates and versions, -273 for the colour scale, -1 for
     # the distance, no markers, no visible picture.
     unset = _message(
@@ -529,7 +621,7 @@ def test_is2_tells_when_and_how_the_picture_was_taken(tmp_path):
         (14, _message((6, -273.0), (7, -273.0))),
         (19, _message((1, -1.0))),
     )
-    with zipfile.ZipFile(tmp_path / "a.is2") as archive:
+    with zipfile.ZipFile(_wide_is2(tmp_path / "a.is2")) as archive:
         absent = dict.fromkeys(archive.namelist())
     bare = {
         **absent,
@@ -549,9 +641,10 @@ def test_is2_tells_when_and_how_the_picture_was_taken(tmp_path):
     assert image["CenterTemp"] == image["data"][1, WIDE // 2 - 1]  # the centre, without a marker
     assert image["CaptureDateTime"] is None  # nor does that header row hold a clock
 
+
+def test_is2_damaged_notes_or_json_cost_only_themselves(tmp_path):
     # Notes and marker settings are XML: damage there, entity declarations or an encoding the
-    # parser refuses cost the notes, not the picture. Damage in a marker itself is an error
-    # like any other.
+    # parser refuses cost the notes, not the picture.
     declared = (
         '<!DOCTYPE annotations [<!ENTITY b "c">]><annotations><anncat name="n" type="user">'
         '<it checked="true">&b;</it></anncat></annotations>'
@@ -584,6 +677,10 @@ def test_is2_tells_when_and_how_the_picture_was_taken(tmp_path):
     for text in ("5", "[" * 100_000 + "]" * 100_000, '{"IRPROP_THERMAL_IMAGE_TITLE":null}'):
         image = read_is2(_wide_is2(tmp_path / "g.is2", {"ImageProperties.json": text}))
         assert image["Title"] is None and image["Comments"] is None, text[:40]
+
+
+def test_is2_damaged_marker_is_an_error(tmp_path):
+    # Unlike its notes, damage in a marker itself is an error like any other.
     for damaged in (_message((1, 7)), _message((1, _message((1, 1.5), (2, 2)))), b"\x12\x02\x08"):
         members = {"Markers/Standard/Centerpoint.gpbenc": damaged}
         if damaged == b"\x12\x02\x08":  # properties cut short: what is there is read
@@ -591,6 +688,13 @@ def test_is2_tells_when_and_how_the_picture_was_taken(tmp_path):
             continue
         with pytest.raises(ValueError, match="protobuf|unexpected type"):
             read_is2(_wide_is2(tmp_path / "h.is2", members))
+
+
+def test_text_properties_from_the_json(tmp_path):
+    names = ("IMAGE_COMMENTS", "IMAGER_IR_LENSES", "IMAGER_IR_LENSES_SN")
+    text = "{" + ",".join(f'"IRPROP_THERMAL_{name}":"{name}"' for name in names) + "}"
+    image = read_is2(_wide_is2(tmp_path / "j.is2", {"ImageProperties.json": text}))
+    assert (image["Comments"], image["IRLenses"], image["IRLensesSerial"]) == names
 
 
 def test_clock_is_a_time_of_day_and_a_date(tmp_path):
@@ -710,25 +814,18 @@ def test_damaged_archive_is_a_bad_zip_file(tmp_path):
         with pytest.raises(zipfile.BadZipFile):
             read_is2(tmp_path / "bad.is2")
         assert main([str(tmp_path / "bad.is2")]) == 1
+    # A deflate stream that cannot be inflated, which zipfile lets through as zlib.error.
+    with zipfile.ZipFile(tmp_path / "bad.is2", "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("CameraInfo.gpbenc", _camera_info() * 20)
+    damaged = bytearray((tmp_path / "bad.is2").read_bytes())
+    damaged[30 + len("CameraInfo.gpbenc")] = 0x07  # a block type deflate does not have
+    (tmp_path / "bad.is2").write_bytes(damaged)
+    with pytest.raises(zipfile.BadZipFile):
+        read_is2(tmp_path / "bad.is2")
+    assert main([str(tmp_path / "bad.is2")]) == 1
 
 
-def test_cli_prints_summary_and_exports_csv(tmp_path, capsys):
-    path = _classic_is2(tmp_path / "a.is2", TEMPERATURES, LOW_RANGE, 0.95, 22.0)
-    assert main([str(path), "--export-csv", str(tmp_path / "out.csv")]) == 0
-    out = capsys.readouterr().out
-    assert "Size: 8 x 6" in out and "Emissivity: 0.95, transmission: 1, background: 22.0" in out
-    assert "Captured: unknown" in out
-    assert "min -20.0 °C, max 390.0 °C, average 185.0 °C, center 145.7 °C" in out
-    np.testing.assert_allclose(
-        np.loadtxt(tmp_path / "out.csv", delimiter=","), read_is2(path)["data"], atol=0.005
-    )
-    assert main([str(tmp_path / "missing.is2")]) == 1
-    assert main([str(_rex_is2(tmp_path / "b.is2", "TiNew", range(WIDTH * HEIGHT)))]) == 1
-    (tmp_path / "cut.is2").write_bytes(path.read_bytes()[:-30])  # a half-copied file
-    assert main([str(tmp_path / "cut.is2")]) == 1
-    capsys.readouterr()
-    assert main([str(_wide_is2(tmp_path / "wide.is2"))]) == 0
-    assert "Captured: 2026-12-18 10:50:20.135" in capsys.readouterr().out.splitlines()
+# --- synthetic .is3 files -------------------------------------------------------------
 
 
 def _ebml(element_id, *children):
@@ -738,18 +835,21 @@ def _ebml(element_id, *children):
     return id_bytes + (1 << 56 | len(payload)).to_bytes(8, "big") + payload
 
 
-def _is3(path, visible, thermal, attachment, thermal_size=(640, 481), audio=(), sound=None):
+def _is3(
+    path, visible, thermal, attachment, thermal_size=(640, 481), audio=(), sound=None, grouped=False
+):
     """Write a Matroska file laid out like an .is3: an H.264 track, a V_FLUKE/HUFF track,
     the audio track some videos have (``sound``: its samples per second, channels and bits
     per sample; ``None`` for one the track does not give, bytes for a frequency as they are)
-    and the Fluke attachment."""
+    and the Fluke attachment. ``grouped``: frames as Blocks in BlockGroups."""
 
     def track(number, codec, width, height):
         size = _ebml(0xB0, width.to_bytes(2, "big")), _ebml(0xBA, height.to_bytes(2, "big"))
         return _ebml(0xAE, _ebml(0xD7, bytes([number])), _ebml(0x86, codec), _ebml(0xE0, *size))
 
-    def block(number, frame):  # SimpleBlock: track, int16 timecode, flags, frame
-        return _ebml(0xA3, bytes([0x80 | number, 0, 0, 0]) + frame)
+    def block(number, frame):  # track, int16 timecode, flags, frame
+        content = bytes([0x80 | number, 0, 0, 0]) + frame
+        return _ebml(0xA0, _ebml(0xA1, content)) if grouped else _ebml(0xA3, content)
 
     info = _ebml(0x2AD7B1, (2_000_000).to_bytes(3, "big")), _ebml(0x4489, struct.pack(">d", 2500.0))
     tracks = [track(1, b"V_MPEG4/ISO/AVC", 640, 480), track(2, b"V_FLUKE/HUFF", *thermal_size)]
@@ -800,14 +900,22 @@ def test_is3_extracts_visible_track_and_metadata_synthetic(tmp_path, capsys):
         read_is3(tmp_path / "other.is3", output_dir=tmp_path / "bad")
     assert not (tmp_path / "bad").exists()  # nothing is left behind
     assert (video["CameraModel"], video["ThermalCodecID"]) == ("TiTest", "V_FLUKE/HUFF")
+    assert (video["FileName"], video["CameraManufacturer"]) == ("CLIP.IS3", "Fluke")
     # Thermal frames that cannot be decoded cost what only they can tell, nothing else.
     assert video["StartDateTime"] is video["EndDateTime"] is video["FrameRate"] is None
     assert video["markers"] == [] and video["preview"] is None and video["audio_path"] is None
-    assert main([str(path)]) == 0 and "5.0 s, 2 frames" in capsys.readouterr().out
-    assert (tmp_path / "CLIP_visible.h264").exists()  # default: next to the source
+    # What the command line refuses it refuses before reading: nothing is written.
     assert main([str(path), "--export-csv", str(tmp_path / "out.csv")]) == 1
     assert "Only .is2" in capsys.readouterr().err
+    assert not (tmp_path / "CLIP_visible.h264").exists()
+    assert main([str(tmp_path / "x.mkv")]) == 1 and ".is3" in capsys.readouterr().err
+    assert main([str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "5.0 s, 2 frames" in out and "640 x 480 -> " in out  # sizes as for an image
+    assert (tmp_path / "CLIP_visible.h264").exists()  # default: next to the source
 
+
+# --- V_FLUKE/HUFF frames --------------------------------------------------------------
 
 # (code, code length, value). The first bit read is bit 0 of the code; the last entry is the
 # escape, whatever its value, and an ordinary entry may hold that value too.
@@ -847,19 +955,54 @@ def _unchanged(count):
     return bytes.fromhex("0000 0100 0000 0100 0000") + bytes(2 * -(-count // 16))
 
 
+def _decoder_calls(monkeypatch):
+    """A list that fills with what the readers ask of the frame decoder: payload, previous
+    frame, samples and limit of each call."""
+    calls = []
+
+    def spy(*asked, **more):
+        calls.append(asked)
+        return decode_frame(*asked, **more)
+
+    monkeypatch.setattr(is3, "decode_frame", spy)
+    return calls
+
+
+def _set_walkers(monkeypatch):
+    """Give the decoder the numbers that the frames of the tests below are made for, so that
+    they still test what they say when it is tuned."""
+    for name, number in [("_WALK", 160), ("_RUN_UP", 40), ("_FEWEST", 128), ("_HOPS", 400)]:
+        monkeypatch.setattr(_huff, name, number)
+
+
+def _followed_by_loop(monkeypatch):
+    """A list that fills, for each frame read by walkers, with how often the chain of symbols
+    was not on the walkers' hops and how many symbols the Python loop read for it then."""
+    frames = []
+    followed = _huff._followed
+
+    def spy(*given):
+        starts, runs, position = followed(*given)
+        frames.append((len(runs), len(starts)))
+        return starts, runs, position
+
+    monkeypatch.setattr(_huff, "_followed", spy)
+    return frames
+
+
 def test_huff_frames_round_trip():
     rng = np.random.default_rng(0)
     # Steps of 0 and ±1 use the table, ±2 and the jumps are escaped; sums wrap at 16 bits.
     key = np.cumsum(rng.integers(-2, 3, 600)) % 65536
     key[:5] = 0, 65535, 0, 40000, 39999
     delta = (key + rng.integers(-2, 3, key.size)) % 65536
-    decoded_key = _decode_frame(_huff_frame(key), None, key.size)
+    decoded_key = decode_frame(_huff_frame(key), None, key.size)
     assert decoded_key.dtype == np.uint16 and np.array_equal(decoded_key, key)
-    assert np.array_equal(_decode_frame(_huff_frame(delta, key), decoded_key, key.size), delta)
+    assert np.array_equal(decode_frame(_huff_frame(delta, key), decoded_key, key.size), delta)
     assert np.array_equal(
-        _decode_frame(_huff_frame(delta, delta, HUFF_REPEAT), delta, key.size), delta
+        decode_frame(_huff_frame(delta, delta, HUFF_REPEAT), delta, key.size), delta
     )
-    assert np.array_equal(_decode_frame(_huff_frame(key, table=HUFF_LONG), None, key.size), key)
+    assert np.array_equal(decode_frame(_huff_frame(key, table=HUFF_LONG), None, key.size), key)
     for damaged, error in [
         (_huff_frame(key)[:-2], "truncated"),  # the stream ends early
         (_huff_frame(key)[:100], "truncated"),  # or much earlier: the walk runs off its end
@@ -867,40 +1010,42 @@ def test_huff_frames_round_trip():
         (_huff_frame(key)[:9], "Truncated"),  # cut inside the table
         (_huff_frame(key, table=HUFF_TABLE[1:]), "prefix code"),  # a window matches no entry
         (_huff_frame(key, table=[(0, 1, 0), (1, 1, 1), (1, 2, -1)]), "prefix code"),  # or two
+        # Or the lengths are those of a prefix code, and still two codes start alike.
+        (_huff_frame(key, table=[(0, 1, 0), (0b00, 2, 1), (0b01, 2, -1)]), "prefix code"),
         (_huff_frame(key, table=[(0, 0, 0), *HUFF_TABLE]), "code length"),
         (_huff_frame(key, table=[(0, 17, 0), *HUFF_TABLE]), "code length"),
     ]:
         with pytest.raises(ValueError, match=error):
-            _decode_frame(damaged, None, key.size)
+            decode_frame(damaged, None, key.size)
     # Two kinds of frame are not coded: the samples as they are, and "nothing changed".
     for marker in (b"\x02\x00", b"\x02\x01"):
         stored = marker + b"\x07\x00" + key.astype("<u2").tobytes()
-        assert np.array_equal(_decode_frame(stored, None, key.size), key)
+        assert np.array_equal(decode_frame(stored, None, key.size), key)
         for wrong_length in (stored[:-2], stored + b"\x00\x00"):
             with pytest.raises(ValueError, match="Truncated"):
-                _decode_frame(wrong_length, None, key.size)
-    assert np.array_equal(_decode_frame(_unchanged(key.size), delta, key.size), delta)
+                decode_frame(wrong_length, None, key.size)
+    assert np.array_equal(decode_frame(_unchanged(key.size), delta, key.size), delta)
     # The first samples alone (the header row of a frame) come out the same, whatever the
     # kind of frame, from the start of the stream.
     for limit in (1, 7, key.size):
-        part = _decode_frame(_huff_frame(key), None, key.size, limit)
+        part = decode_frame(_huff_frame(key), None, key.size, limit)
         assert part.dtype == np.uint16 and np.array_equal(part, key[:limit])
-        following = _decode_frame(_huff_frame(delta, key), part, key.size, limit)
+        following = decode_frame(_huff_frame(delta, key), part, key.size, limit)
         assert np.array_equal(following, delta[:limit])
-        long_codes = _decode_frame(_huff_frame(key, table=HUFF_LONG), None, key.size, limit)
+        long_codes = decode_frame(_huff_frame(key, table=HUFF_LONG), None, key.size, limit)
         assert np.array_equal(long_codes, key[:limit])
-        assert np.array_equal(_decode_frame(stored, None, key.size, limit), key[:limit])
-        assert _decode_frame(_unchanged(key.size), part, key.size, limit) is part
+        assert np.array_equal(decode_frame(stored, None, key.size, limit), key[:limit])
+        assert decode_frame(_unchanged(key.size), part, key.size, limit) is part
     with pytest.raises(ValueError, match="truncated"):  # the stream ends before the 600th
-        _decode_frame(_huff_frame(key)[:60], None, key.size, key.size)
+        decode_frame(_huff_frame(key)[:60], None, key.size, key.size)
     ones = _huff_frame(np.zeros(16, np.uint16), table=HUFF_REPEAT)  # 16 one-bit symbols
-    assert _decode_frame(ones, None, 40, 16).tolist() == [0] * 16
+    assert decode_frame(ones, None, 40, 16).tolist() == [0] * 16
     with pytest.raises(ValueError, match="truncated"):  # the 17th would be read from nothing
-        _decode_frame(ones, None, 40, 17)
+        decode_frame(ones, None, 40, 17)
     with pytest.raises(ValueError, match="Truncated"):  # a stored frame is checked whole
-        _decode_frame(stored[:-2], None, key.size, 7)
+        decode_frame(stored[:-2], None, key.size, 7)
     still = np.zeros(320 * 241, np.uint16)  # a real frame: a multiple of 16 samples, 9650 bytes
-    assert _decode_frame(is3._UNCHANGED + bytes(9640), still, still.size) is still
+    assert decode_frame(_huff._UNCHANGED + bytes(9640), still, still.size) is still
     for unknown in (
         b"\x01\x02" + _huff_frame(key)[2:],
         b"\x03\x01" + bytes(100),
@@ -910,19 +1055,18 @@ def test_huff_frames_round_trip():
         _unchanged(key.size)[:-1] + b"\x01",  # a bit set where all were 0
     ):
         with pytest.raises(UnsupportedCameraError, match="frame type"):
-            _decode_frame(unknown, key, key.size)
+            decode_frame(unknown, key, key.size)
     with pytest.raises(UnsupportedCameraError, match="frame type"):  # nothing to repeat
-        _decode_frame(_unchanged(key.size), None, key.size)
-    full = _huff_frame(np.zeros(16, np.uint16), table=HUFF_REPEAT)  # 16 one-bit symbols
-    assert _decode_frame(full, None, 1).tolist() == [0]  # 15 bits of padding are fine
-    for payload, count in [(full, 17), (full + b"\x00\x00", 16)]:  # 1 bit short, 16 spare
+        decode_frame(_unchanged(key.size), None, key.size)
+    assert decode_frame(ones, None, 1).tolist() == [0]  # 15 bits of padding are fine
+    for payload, count in [(ones, 17), (ones + b"\x00\x00", 16)]:  # 1 bit short, 16 spare
         with pytest.raises(ValueError, match="truncated"):
-            _decode_frame(payload, None, count)
+            decode_frame(payload, None, count)
     # A size no picture has is refused without building anything of that size.
     with pytest.raises(UnsupportedCameraError, match="frame type"):
-        _decode_frame(_unchanged(16), still, 1 << 62)
+        decode_frame(_unchanged(16), still, 1 << 62)
     with pytest.raises(ValueError, match="Truncated"):  # more samples than the frame has
-        _decode_frame(stored, None, key.size, key.size + 1)
+        decode_frame(stored, None, key.size, key.size + 1)
     # Every symbol escaped with a 16-bit escape code: 32 bits each, the most there can be,
     # which is what bounds the bytes read for the first samples.
     table = [*(((1 << n) - 1, n + 1, 1 - n) for n in range(15)), (0x7FFF, 16, 99), (-1, 16, 0)]
@@ -930,8 +1074,377 @@ def test_huff_frames_round_trip():
     longest = _huff_frame(samples, table=table)
     assert len(longest) == 4 + 6 * len(table) + 4 * samples.size
     for limit in (None, 1, 7, samples.size):
-        assert np.array_equal(_decode_frame(longest, None, 40, limit), samples[:limit])
-    assert is3._float(struct.pack(">f", 2.5), "x") == 2.5  # floats of 4 bytes are read too
+        assert np.array_equal(decode_frame(longest, None, 40, limit), samples[:limit])
+
+
+def test_huff_which_refusal_a_damaged_head_gets():
+    key = np.arange(600) % 7
+    frame, table_end = _huff_frame(key), 4 + 6 * len(HUFF_TABLE)
+    # What is wrong is named, not only refused: no head, no table, a table cut before its last
+    # byte, a table and no stream.
+    for damaged, words in [
+        (b"", "Truncated V_FLUKE/HUFF frame"),
+        (b"\x01", "Truncated V_FLUKE/HUFF frame"),
+        (b"\x01\x01\x00\x00" + bytes(100), "Truncated V_FLUKE/HUFF frame"),
+        (frame[: table_end - 1], "Truncated V_FLUKE/HUFF frame"),
+        (frame[:table_end], "Corrupt or truncated V_FLUKE/HUFF frame"),
+    ]:
+        for limit in (None, 7):
+            with pytest.raises(ValueError, match=f"^{words}$"):
+                decode_frame(damaged, None, key.size, limit)
+    # The kind of frame comes before the number of entries, which in an unknown kind may be
+    # anything, more than the frame holds too.
+    with pytest.raises(UnsupportedCameraError, match="frame type '0102'"):
+        decode_frame(b"\x01\x02\xff\xff" + bytes(100), None, key.size)
+    # 00 00 is known with one table only: here the code stands for 1.
+    other = _unchanged(key.size)
+    with pytest.raises(UnsupportedCameraError, match="frame type '0000'"):
+        decode_frame(other[:8] + b"\x01\x00" + other[10:], key.astype(np.uint16), key.size)
+
+
+def test_huff_stream_that_ends_in_or_before_an_escape():
+    # The bits past the end read as 0, so a stream can seem to go on. It is refused as
+    # truncated all the same, however far past the end the symbol of an escape would be.
+    # The escape is a 1 and fifteen 0s, and the stream seven 0s and its first bit:
+    # the symbol would start 15 bits past the end, the furthest it can.
+    table = [(0, 1, 0), *((1 - (1 << (n - 1)), n, n) for n in range(2, 17)), (1, 16, 0)]
+    head = b"\x01\x01" + struct.pack(f"<h{3 * len(table)}h", len(table), *sum(table, ()))
+    with pytest.raises(ValueError, match="^Corrupt or truncated"):
+        decode_frame(head + b"\x80", None, 8, 8)
+    # The escape is sixteen 0s, and the stream sixteen 1s, each a symbol. A 17th is wanted: it
+    # would start at the end, as an escape.
+    table = [*((-(1 << n), n + 1, n) for n in range(16)), (0, 16, 0)]
+    head = b"\x01\x01" + struct.pack(f"<h{3 * len(table)}h", len(table), *sum(table, ()))
+    assert decode_frame(head + b"\xff\xff", None, 40, 16).tolist() == [0] * 16
+    with pytest.raises(ValueError, match="^Corrupt or truncated"):
+        decode_frame(head + b"\xff\xff", None, 40, 17)
+
+
+def test_huff_bits_above_a_code_mean_nothing():
+    # A code is the low bits of its int16, as many as its length says; the others may be set.
+    key = np.cumsum(np.random.default_rng(5).choice([0, -1, -2, -5, 2, 1000], 24_000)) % 65536
+    noisy = [(code | -(1 << length), length, value) for code, length, value in HUFF_TABLE]
+    assert np.array_equal(decode_frame(_huff_frame(key[:600], table=noisy), None, 600), key[:600])
+    # HUFF_LONG with the other bit everywhere: the escape is the code 1, of 1 bit (17 with its
+    # symbol, the fewest an escape can take), and the codes have bits set above their length.
+    other = [(~code, length, value) for code, length, value in HUFF_LONG]
+    assert np.array_equal(decode_frame(_huff_frame(key, table=other), None, key.size), key)
+
+
+def test_huff_whole_frames_decode_alike_whichever_way(monkeypatch):
+    """A whole frame has two ways round the loop that goes from one symbol to the next: many
+    walkers read a long one at once, and one that repeats the frame before it is read from
+    its few other symbols. Both must give the samples the loop gives and refuse what it
+    refuses; which way a frame went, and how long it took, is not looked at."""
+    rng = np.random.default_rng(1)
+    # Long enough for walkers, with symbols of 2 to 17 bits. The first quarter of the second
+    # frame hardly changes: its stretches hold many more symbols than the others, and the
+    # walkers stop hopping before those of that quarter are through them.
+    count = _huff._FEWEST * _huff._WALK + 3_520  # 24,000
+    key = np.cumsum(rng.choice([0, -1, -2, -5, 2, 1000], count)) % 65536
+    steps = rng.choice([0, -1, -3, 2, -700], count)
+    steps[: count // 4] = rng.choice([0, 0, 0, 0, 0, 0, 0, 0, 0, -1], count // 4)
+    delta = (key + steps) % 65536
+    frames = [_huff_frame(key, table=HUFF_LONG), _huff_frame(delta, key, HUFF_LONG)]
+    # A stream that keeps a walker out of step: 2-bit codes that read as 2-bit codes one bit
+    # off as well, and now and then a 3-bit one, after which the symbols start on the other
+    # bits: a walker that sets off on the old ones is out of step, the others in.
+    table = [(0b00, 2, 0), (0b10, 2, 1), (0b01, 2, 5), (0b011, 3, -1), (0b111, 3, 7)]
+    steps = rng.choice([0, 1], count)
+    steps[100::240] = -1
+    off_step = np.cumsum(steps)
+    frames.append(_huff_frame(off_step, table=table))
+    # Four 2-bit codes and no other symbol: every stretch is 160 symbols to the bit, and
+    # every walker lands on the very end of its own.
+    table = [(0b00, 2, 0), (0b01, 2, 1), (0b10, 2, 5), (0b11, 2, -1)]
+    even = np.cumsum(rng.choice([0, 1], count))
+    frames.append(_huff_frame(even, table=table))
+    assert len(frames[3]) == 4 + 6 * 4 + 2 * count // 8
+    # A table of 256 codes, as real ones have and more (up to 4088).
+    wide = np.cumsum(rng.integers(-128, 127, count)) % 65536
+    frames.append(_huff_frame(wide, table=[(n, 8, n - 128) for n in range(256)]))
+    for walk in (_huff._WALK, count):  # with the walkers, then too few symbols for them
+        monkeypatch.setattr(_huff, "_WALK", walk)
+        decoded = decode_frame(frames[0], None, count)
+        assert decoded.dtype == np.uint16 and np.array_equal(decoded, key)
+        assert np.array_equal(decode_frame(frames[1], decoded, count), delta)
+        assert np.array_equal(decode_frame(frames[2], None, count), off_step)
+        assert np.array_equal(decode_frame(frames[3], None, count), even)
+        assert np.array_equal(decode_frame(frames[4], None, count), wide)
+        table_only = frames[0][: 4 + 6 * len(HUFF_LONG)]
+        for damaged, samples in [(frames[0][:-2], count), (frames[0] + bytes(2), count)] + [
+            (frames[0], count + 1),  # one more than there are: read from the padding
+            (table_only + bytes(2), count),  # hardly any stream: no stretch to cut it into
+            # A bit a sample, all of them the 1-bit code, which here is the escape: each
+            # needs 16 bits more.
+            (table_only + bytes(count // 8), count),
+        ]:
+            with pytest.raises(ValueError, match="truncated"):
+                decode_frame(damaged, None, samples)
+
+    # A frame that repeats the one before it but for a few samples: the first two, one in the
+    # middle that is escaped, the last. Then a keyframe whose 1-bit code is the other bit, is
+    # not the first entry and stands for a step of -3, with two escapes (the first symbol is
+    # one) and two steps of 0 (the last symbol is one).
+    still = key[:600].copy()
+    still[[0, 1, 300, 599]] += np.array([1, -1, 500, -1])
+    repeated = _huff_frame(still % 65536, key[:600])
+    table = [(0b10, 2, 0), (0b1, 1, -3), (0b00, 2, 9)]
+    falling = np.full(600, -3)
+    falling[[0, 7, 8, 599]] = 60_000, 0, 1000, 0
+    slope = _huff_frame(np.cumsum(falling), table=table)
+    for payload, previous, expected in [
+        (repeated, key[:600].astype(np.uint16), still % 65536),
+        (slope, None, np.cumsum(falling)),
+    ]:
+        assert 8 * (len(payload) - 4 - 6 * payload[2]) < 1.25 * 600  # hardly a bit a symbol
+        assert np.array_equal(decode_frame(payload, previous, 600), expected)
+        # Too short, too long, more samples than there are symbols, a size no picture has
+        # (it does not fit a float), and more bits than that many symbols can take, which
+        # is refused before the stream is looked at.
+        for damaged, samples in [(payload[:-2], 600), (payload + bytes(2), 600), (payload, 617)] + [
+            (payload, 1 << 1100),
+            (payload + bytes(4000), 600),
+        ]:
+            with pytest.raises(ValueError, match="truncated"):
+                decode_frame(damaged, previous, samples)
+    # The fewest and the most bits a frame can have: every symbol the 1-bit code and no
+    # padding, every symbol escaped under a 16-bit code and a byte left over.
+    same = _huff_frame(key[:608], key[:608])
+    assert 8 * (len(same) - 4 - 6 * same[2]) == 608
+    assert np.array_equal(decode_frame(same, key[:608].astype(np.uint16), 608), key[:608])
+    table = [*(((1 << n) - 1, n + 1, n) for n in range(15)), (0x7FFF, 16, 15), (-1, 16, 0)]
+    climb = np.cumsum(np.full(40, 1000))
+    longest = _huff_frame(climb, table=table) + bytes(1)
+    assert 8 * (len(longest) - 4 - 6 * longest[2]) == 32 * 40 + 8
+    assert np.array_equal(decode_frame(longest, None, 40), climb)
+
+
+def test_huff_walkers_only_save_time(monkeypatch):
+    """The symbols of a long frame are those on the chain, the path from bit 0. Walkers find
+    most of it; where none is on it a Python loop reads it, and the samples are the same.
+    These frames put the walkers on the chain, off it, or stop them early. How much the loop
+    read is looked at where that is what the frame is for."""
+    loop = _followed_by_loop(monkeypatch)
+    _set_walkers(monkeypatch)
+    rng = np.random.default_rng(2)
+    count = 24_000
+
+    # Codes of 4 bits and an escape of 20: a symbol starts on a multiple of 4 bits. A stretch
+    # of 160 average symbols is 642 bits here, and of walkers that set off every 642 bits
+    # every other one would stand between symbols for good. Stretches are cut on multiples
+    # of 4 bits, and the walkers find every symbol.
+    table = [(n, 4, n - 8) for n in range(16)]
+    steps = rng.integers(-8, 7, count)
+    steps[rng.choice(count, 24, replace=False)] = 1000
+    nibbles = 30_000 + np.cumsum(steps)
+    frame = _huff_frame(nibbles, table=table)
+    assert (_huff._WALK * 8 * (len(frame) - 4 - 6 * len(table)) // count) % 4
+    assert np.array_equal(decode_frame(frame, None, count), nibbles)
+    assert loop[-1] == (0, 0)
+
+    # Codes of 9 bits: two do not fit in the 16 bits a walker looks at, so it hops a symbol
+    # at a time and makes 40 hops before it is in its stretch, more than the 32 among which
+    # the bit where the chain comes in is first looked for. The walkers find every symbol.
+    table = [(n, 9, n - 256) for n in range(512)]
+    steps = rng.integers(-40, 41, count)
+    steps[:200] = 254  # (up to where the sum will not wrap: that would be an escape, 25 bits)
+    wide = np.cumsum(steps)
+    assert np.array_equal(decode_frame(_huff_frame(wide, table=table), None, count), wide)
+    assert loop[-1] == (0, 0)
+
+    # Seven codes of 3 bits and the escape, 19 bits. The steps used have one 1 bit at most, so
+    # they read as codes of 3 bits from any bit: a walker that sets off between two symbols
+    # stays there. Walkers set off on multiples of 3 bits, and each escape moves the symbols
+    # on by one bit: after 27 escapes the walkers are on the chain, after the next off it,
+    # after two more on it again. Hops are two symbols, and a stretch is 161 symbols, so the
+    # chain also comes to a walker between the two symbols of its hop. (In the first frame the
+    # escape that puts the walkers on it again is the last symbol of a stretch: it ends on a
+    # bit where the walker of that stretch stood too, but after the hops of its stretch.)
+    table = [*((n, 3, n) for n in range(7)), (7, 3, 0)]
+    for off, still_off, on, least, most in [
+        # Off the chain for most of the frame: the loop reads that.
+        (27, 11_000, 22_060, 3 * count // 4, count),
+        # Off it for an eighth of the frame: the walkers are found again after it.
+        (2_000, 3_500, 5_000, 0, count // 8),
+    ]:
+        steps = rng.choice([0, 1, 2, 4], count)
+        steps[[off - 1, still_off - 1, on - 1]] = 0  # (no three 1 bits but in an escape)
+        steps[[*range(27), off, still_off, on]] = 8
+        drifting = np.cumsum(steps)
+        assert np.array_equal(
+            decode_frame(_huff_frame(drifting, table=table), None, count), drifting
+        )
+        assert least < loop[-1][1] < most
+
+    # Walkers that are given too few hops to get through their stretches, or to them at all:
+    # the loop reads what they did not, from wherever they stopped.
+    key = np.cumsum(rng.choice([0, -1, -2, -5, 2, 1000], count)) % 65536
+    frame = _huff_frame(key, table=HUFF_LONG)
+    for hops in (_huff._HOPS, 100, 60, 30, 1):
+        with monkeypatch.context() as patch:
+            patch.setattr(_huff, "_HOPS", hops)
+            assert np.array_equal(decode_frame(frame, None, count), key)
+    assert loop[-5][1] < count // 50 < count // 8 < loop[-1][1]  # with all their hops, with one
+
+    # Four codes of 2 bits, one of them the escape (18 bits), which is every 160th symbol: a
+    # stretch is 160 symbols to the bit, and every walker does what the one before it did.
+    # Stopped after 80 hops, each stands one symbol short of the bit the next one set off
+    # from. After 81 it stands one symbol past that bit, between the two symbols of the next
+    # one's first hop.
+    table = [(0b00, 2, 0), (0b10, 2, 1), (0b01, 2, 5), (0b11, 2, -1)]
+    steps = rng.choice([0, 1], count)
+    steps[::160] = 3
+    regular = np.cumsum(steps)
+    frame = _huff_frame(regular, table=table)
+    for hops in range(76, 86):
+        with monkeypatch.context() as patch:
+            patch.setattr(_huff, "_HOPS", hops)
+            assert np.array_equal(decode_frame(frame, None, count), regular)
+        if hops >= 80:  # (148 of the 150 walkers: the first sets off at bit 0 and gets further)
+            assert loop[-1] == ((148, 148) if hops == 80 else (0, 0))
+
+    # Codes of 2 bits and escapes of 32, in a frame of such a length that the last stretch is
+    # 1 bit: 22,550 symbols, 54 of them escaped, are 46,720 bits; a stretch is 331 bits and
+    # its walker sets off 82 bits before it; hops are made up to bit 46,672, 48 from the end.
+    # The chain hops from bit 46,670 to 46,674, over the last stretch, and the walker of that
+    # stretch from 46,668 to 46,672 to 46,676: the chain could join it between two symbols,
+    # but past all the hops it made for its stretch. So the loop takes over there.
+    table = [*(((1 << n) - 1, n + 1, n) for n in range(15)), (0x7FFF, 16, 15), (-1, 16, 0)]
+    steps = np.ones(22_550, np.int64)
+    steps[:54] = 300
+    frame = _huff_frame(np.cumsum(steps), table=table)
+    assert len(frame) == 4 + 6 * len(table) + 46_720 // 8
+    assert np.array_equal(decode_frame(frame, None, steps.size), np.cumsum(steps))
+    assert loop[-1] == (1, 0)
+
+    # The same codes, and a frame that ends with an escape and 2 or 15 bits of padding (the
+    # most there can be), asked for one sample fewer than it holds. The loop then has 34 or 47
+    # bits left over and refuses the frame, so no walker may hop over that escape: it would
+    # have used the stream up. (In frames of several lengths: the walkers stop sooner or later
+    # before the end.)
+    for fewer in (0, 40, 80, 120):
+        for more, padding in ((0, 2), (1, 15)):  # one code more, and one of them of 3 bits
+            size = count - fewer + more
+            steps = np.ones(size, np.int64)
+            steps[[0, -1]] = 1 + more, -1000
+            frame = _huff_frame(np.cumsum(steps), table=table)
+            stream = 2 * (size - 1) + more + 32 + padding
+            assert len(frame) == 4 + 6 * len(table) + stream // 8 and stream % 16 == 0
+            assert np.array_equal(decode_frame(frame, None, size), np.cumsum(steps))
+            with pytest.raises(ValueError, match="truncated"):
+                decode_frame(frame, None, size - 1)
+
+
+def test_huff_walkers_slow_late_or_one_bit_away(monkeypatch):
+    _set_walkers(monkeypatch)
+    count = 24_000
+
+    # A code of 16 bits, "11", thirteen 0s and "1", again and again: read from the bit before
+    # it, it is "111" and thirteen codes of 1 bit, which takes seven hops where the code takes
+    # one. A stretch is 160 of these codes to the bit (the escape, 32 bits, makes up for the
+    # code of 1 bit), so the walkers are all in step up to that code, near the end, and all out
+    # of step after it. When the first ones are done the others are still in their run-ups:
+    # they never come to where the chain enters, and the loop reads the rest. (The code differs
+    # from that of the escape in the last of its 16 bits only: the loop looks at them all.)
+    table = [(0, 1, 0), (1, 2, 1), (7, 3, 2), *((3 - (1 << (n - 1)), n, n) for n in range(4, 17))]
+    table.append((3, 16, 0))
+    steps = np.full(count, 16)
+    steps[[0, 22_000]] = 5000, 0
+    slow = np.cumsum(steps) % 65536
+    assert np.array_equal(decode_frame(_huff_frame(slow, table=table), None, count), slow)
+
+    # Escapes of 32 bits, then 21,400 codes of 1 bit in the last fifth of the stream: a walker
+    # there has 350 hops to make in its stretch (more than fit in 8 bits, and more with its
+    # run-up than the 400 there are), and there are too many of them to be left to the loop.
+    table = [*(((1 << n) - 1, n + 1, n) for n in range(15)), (0x7FFF, 16, 15), (-1, 16, 0)]
+    steps = np.zeros(count, np.int64)
+    steps[:2_600] = 300
+    dense = np.cumsum(steps) % 65536
+    assert np.array_equal(decode_frame(_huff_frame(dense, table=table), None, count), dense)
+
+    # Codes of 1 bit and an escape every 40th symbol: every walker does what the one before it
+    # did. After 62 hops each stands one bit short of where the next one set off, and that is
+    # not on it. (A step of 1 is the escape here.)
+    steps = np.zeros(count, np.int64)
+    steps[::40] = 1
+    regular = np.cumsum(steps)
+    frame = _huff_frame(regular, table=[(1, 1, 0), (0, 1, 9)])
+    # After 31 hops there are 32 rows of stands, as many as are looked at first.
+    for hops in (62, 31):
+        with monkeypatch.context() as patch:
+            patch.setattr(_huff, "_HOPS", hops)
+            assert np.array_equal(decode_frame(frame, None, count), regular)
+
+
+def test_huff_long_frame_that_nearly_repeats():
+    """A frame that mostly repeats the one before it is read from its other symbols. Here one
+    sample in fourteen changed, some next to each other, and forty are escaped with 16 bits of
+    both values, which must not be taken for symbols. A frame with twice the changes is over
+    the 1.25 bits a sample to which frames are read that way, and comes out right too."""
+    rng = np.random.default_rng(4)
+    count = 24_000
+    previous = rng.integers(1000, 50_000, count).astype(np.uint16)
+    for changes, thin in [(0.07, True), (0.2, False)]:
+        steps = rng.choice([0, 1, -1], count, p=[1 - changes, 0.7 * changes, 0.3 * changes])
+        steps[rng.choice(count, 40, replace=False)] = 0x35CA
+        steps[[0, -1]] = 0x35CA, 1  # the first symbol is an escape, the last is not the 1-bit code
+        expected = previous + steps
+        payload = _huff_frame(expected, previous)
+        assert (8 * (len(payload) - 4 - 6 * len(HUFF_TABLE)) < 1.25 * count) == thin
+        assert np.array_equal(decode_frame(payload, previous, count), expected)
+        for damaged, samples in [(payload[:-2], count), (payload + bytes(2), count)] + [
+            (payload, count + 17),
+        ]:
+            with pytest.raises(ValueError, match="truncated"):
+                decode_frame(damaged, previous, samples)
+
+
+def test_huff_any_buffer_any_size_and_arrays_kept_between_frames():
+    """The three ways to read a frame (a loop for short frames and first rows, walkers, the
+    other symbols of a frame that repeats) take any buffer of bytes, and give the same samples
+    on either side of the sizes that part them. A caller that decodes frame after frame may
+    hand in a dict in which the decoder keeps its large arrays: only the time changes."""
+    rng = np.random.default_rng(3)
+    gate = _huff._FEWEST * _huff._WALK  # from this many samples on, walkers
+    key = np.cumsum(rng.choice([0, -1, -2, -5, 2, 1000], 2 * gate)) % 65536
+    whole = {size: _huff_frame(key[:size], table=HUFF_LONG) for size in (gate - 1, gate, 2 * gate)}
+    for size, payload in whole.items():
+        assert np.array_equal(decode_frame(payload, None, size), key[:size])
+    # First rows are read by the loop however long they are, and only as far as asked.
+    for limit in (1, WIDE, gate - 1, gate, gate + 1000):
+        assert np.array_equal(decode_frame(whole[2 * gate], None, 2 * gate, limit), key[:limit])
+
+    previous = key[:gate].astype(np.uint16)
+    still = previous.copy()
+    still[::50] += 1
+    stored = b"\x02\x00\x00\x00" + previous.tobytes()
+    for payload, before, limit, expected in [
+        (whole[gate], None, None, previous),  # walkers
+        (whole[gate - 1], None, None, previous[:-1]),  # the loop
+        (whole[gate], None, WIDE, previous[:WIDE]),  # a first row
+        (_huff_frame(still, previous), previous, None, still),  # a frame that repeats
+        (stored, None, None, previous),
+        (_unchanged(gate), previous, None, previous),
+    ]:
+        for buffer in (memoryview(payload), bytearray(payload)):
+            decoded = decode_frame(buffer, before, len(expected) if limit is None else gate, limit)
+            assert decoded.dtype == np.uint16 and np.array_equal(decoded, expected)
+
+    kept = {}
+    first = decode_frame(whole[gate], None, gate, scratch=kept)
+    assert kept and np.array_equal(first, previous)
+    longer = decode_frame(whole[2 * gate], None, 2 * gate, scratch=kept)  # needs larger arrays
+    arrays = dict(kept)
+    with pytest.raises(ValueError, match="truncated"):
+        decode_frame(whole[gate][:-2], None, gate, scratch=kept)
+    again = decode_frame(whole[gate], None, gate, scratch=kept)  # and fits in them
+    assert all(kept[name] is array for name, array in arrays.items())
+    # What was returned is not written to by the frames after it, nor part of what is kept.
+    assert np.array_equal(first, previous) and np.array_equal(again, previous)
+    assert np.array_equal(longer, key)
+    for returned in (first, longer, again):
+        assert not any(np.shares_memory(returned, array) for array in kept.values())
 
 
 def test_is3_thermal_frames_synthetic(tmp_path, monkeypatch):
@@ -958,6 +1471,7 @@ def test_is3_thermal_frames_synthetic(tmp_path, monkeypatch):
 
     decoded = list(read_is3_frames(path))
     assert len(decoded) == 5 and decoded[0].shape == (HEIGHT, WIDTH)
+    assert decoded[0].dtype == np.float64
     for frame, (temperatures, _, _) in zip(decoded, scenes):
         np.testing.assert_allclose(frame.ravel(), temperatures, atol=0.5)
     # Selected frames come out the same whatever was skipped: delta frames are decoded from
@@ -975,8 +1489,7 @@ def test_is3_thermal_frames_synthetic(tmp_path, monkeypatch):
         assert all(np.array_equal(a, b) for a, b in zip(chosen, expected))
     assert list(read_is3_frames(path, 5)) == []
     # ... and nothing else is decoded: frame 4 needs its keyframe, frame 3, and no more.
-    calls = []
-    monkeypatch.setattr(is3, "_decode_frame", lambda *a, f=_decode_frame: calls.append(a) or f(*a))
+    calls = _decoder_calls(monkeypatch)
     assert len(list(read_is3_frames(path))) == len(calls) == 5
     assert len(list(read_is3_frames(path, 4))) == 1 and len(calls) == 5 + 2
     monkeypatch.undo()
@@ -998,10 +1511,46 @@ def test_is3_thermal_frames_synthetic(tmp_path, monkeypatch):
     no_curves = _message((1, info), (5, _message((3, 1))))  # a number where a range belongs
     with pytest.raises(ValueError, match="Not a protobuf message"):
         next(read_is3_frames(_is3(tmp_path / "d.is3", [], frames, no_curves, size)))
+    with pytest.raises(ValueError, match="Not a protobuf message"):  # whatever is selected
+        list(read_is3_frames(tmp_path / "d.is3", len(frames)))
     other = tmp_path / "c.is3"
     other.write_bytes(path.read_bytes().replace(b"V_FLUKE/HUFF", b"V_OTHER/CODE"))
     with pytest.raises(UnsupportedCameraError, match="thermal track"):
         next(read_is3_frames(other))
+
+
+def test_is3_each_reader_has_arrays_of_its_own(tmp_path, monkeypatch):
+    # The decoder's large arrays are kept from frame to frame, but by the reader that asked for
+    # the frames: two of them may run in two threads.
+    attachment = _message((1, _message((10, 0.9), (11, 22.0))), (5, _calibration(*BOTH_RANGES)))
+    raw = np.frombuffer(_ir_data(TEMPERATURES, LOW_RANGE, 0.9, 22.0, 511), "<u2")
+    frames = [_huff_frame(raw), _huff_frame(raw, raw)]
+    path = _is3(tmp_path / "clip.is3", [], frames, attachment, (WIDTH, HEIGHT + 1))
+    kept = []
+
+    def spy(*asked, scratch):
+        kept.append(scratch)
+        return decode_frame(*asked, scratch=scratch)
+
+    monkeypatch.setattr(is3, "decode_frame", spy)
+    for _ in range(2):
+        assert len(list(read_is3_frames(path))) == 2
+    assert kept[0] is kept[1] and kept[2] is kept[3] and kept[0] is not kept[2]
+
+
+def test_picture_of_more_rows_than_are_converted_at_once(tmp_path):
+    # 70 rows, not a multiple of the 32 converted together, no two alike, and with fewer count
+    # values than pixels. And a picture of no rows: nothing to convert, no error.
+    attachment = _message((1, _message((10, 0.9), (11, 22.0))), (5, _calibration(*BOTH_RANGES[:1])))
+    scene = np.linspace(30.0, 38.0, 70 * WIDTH)
+    frame = _ir_data(scene, LOW_RANGE, 0.9, 22.0, 511)
+    counts = np.frombuffer(frame, "<u2")[WIDTH:]
+    assert int(counts.max()) - int(counts.min()) < counts.size
+    path = _is3(tmp_path / "a.is3", [], [b"\x02\x00\x00\x00" + frame], attachment, (WIDTH, 71))
+    np.testing.assert_allclose(next(read_is3_frames(path)).ravel(), scene, atol=0.02)
+    empty = b"\x02\x00\x00\x00" + frame[: 2 * WIDTH]
+    path = _is3(tmp_path / "b.is3", [], [empty], attachment, (WIDTH, 1))
+    assert next(read_is3_frames(path)).shape == (0, WIDTH)
 
 
 def test_is3_frames_stored_unchanged_or_not_pictures(tmp_path, monkeypatch):
@@ -1029,14 +1578,39 @@ def test_is3_frames_stored_unchanged_or_not_pictures(tmp_path, monkeypatch):
     assert [str(warning.message).split()[1] for warning in caught] == ["4", "5", "7"]
     not_pictures = [bool(np.isnan(frame).all()) for frame in decoded]
     assert not_pictures == [False] * 4 + [True] * 2 + [False, True]
-    assert decoded[4].shape == (HEIGHT, WIDTH)
+    assert decoded[4].shape == (HEIGHT, WIDTH) and decoded[4].dtype == np.float64
     for index, temperatures in zip((0, 1, 2, 3, 6), (0, 1, 0, 0, 1)):
         np.testing.assert_allclose(decoded[index].ravel(), scenes[temperatures], atol=0.5)
     # Frame 3 needs the frames since the stored one, and no more.
-    calls = []
-    monkeypatch.setattr(is3, "_decode_frame", lambda *a, f=_decode_frame: calls.append(a) or f(*a))
+    calls = _decoder_calls(monkeypatch)
     assert np.array_equal(next(read_is3_frames(path, 3)), decoded[3]) and len(calls) == 3
     assert read_is3(path)["FrameCount"] == 8  # pictures: the audio track has more blocks
+
+
+def test_is3_one_count_of_zero_is_enough(tmp_path):
+    attachment = _message(
+        (1, _message((10, 0.9), (11, 22.0))), (4, _camera_info()), (5, _calibration(*BOTH_RANGES))
+    )
+    raw = np.frombuffer(_ir_data(TEMPERATURES, LOW_RANGE, 0.9, 22.0, 511), "<u2")
+    frames = [raw.copy() for _ in range(5)]
+    frames[1][WIDTH] = 0  # the first count
+    frames[2][-1] = 0  # the last
+    frames[3][3 * WIDTH + 2] = 0  # one in between
+    # A first row that is the start of a longer message: memory, not a header.
+    row = _message((1, _message((1, 0), (2, 511), (30, b"\x01" * 14))))
+    assert len(row) == 2 * WIDTH + 8
+    frames[4][: len(row) // 2] = np.frombuffer(row, "<u2")
+    assert 0 not in frames[4][WIDTH:]
+    stored = [b"\x02\x00\x00\x00" + frame.tobytes() for frame in frames]
+    path = _is3(tmp_path / "clip.is3", [], stored, attachment, (WIDTH, HEIGHT + 1))
+    with pytest.warns(UserWarning, match="not a picture") as caught:
+        decoded = list(read_is3_frames(path))
+    assert [bool(np.isnan(frame).all()) for frame in decoded] == [False] + [True] * 4
+    # Each warning points at the line that asked for the frame, not into the library.
+    assert len(caught) == 4 and {warning.filename for warning in caught} == {__file__}
+
+
+def test_frame_header_holds_the_counter_and_the_range_flags():
     # A header is field 1 holding the numbers 1 and 2: one of the two, or a number, is not.
     for row in (_message((1, _message((1, 0)))), _message((1, _message((2, 511)))), b"\x08\x07"):
         assert frame_header(row) == {}
@@ -1105,6 +1679,7 @@ def test_is3_frame_info_recording_time_and_audio(tmp_path, monkeypatch):
     ]
     info = list(read_is3_frame_info(path))
     assert info == expected
+    assert info[0]["MeasurementRange"] is not info[1]["MeasurementRange"]  # each its own list
     assert [list(frame) for frame in info] == [list(expected[0])] * 5  # the keys, in this order
     for selection in [
         (2, None, 1),
@@ -1118,15 +1693,11 @@ def test_is3_frame_info_recording_time_and_audio(tmp_path, monkeypatch):
     # It goes with read_is3_frames frame by frame ...
     with pytest.warns(UserWarning, match="Frame 3"):
         decoded = list(read_is3_frames(path))
-    assert [bool(np.isnan(frame).all()) for frame in decoded] == [t is None for t in times[:3]] + [
-        True,
-        False,
-    ]
+    assert [bool(np.isnan(frame).all()) for frame in decoded] == [False, False, False, True, False]
     for frame, limits in zip(decoded[:3], (low, low, high)):
         assert limits["RangeLimits"][0] <= frame.min() and frame.max() <= limits["RangeLimits"][1]
     # ... but decodes the header rows only, of the frames it needs only.
-    calls = []
-    monkeypatch.setattr(is3, "_decode_frame", lambda *a, f=_decode_frame: calls.append(a) or f(*a))
+    calls = _decoder_calls(monkeypatch)
     assert list(read_is3_frame_info(path, 4)) == expected[4:]
     assert [call[2:] for call in calls] == [(5 * WIDE, WIDE)] * 3  # the stored frame, and on
     monkeypatch.undo()
@@ -1203,6 +1774,12 @@ def test_is3_unusual_or_damaged_container(tmp_path):
     path.write_bytes(unsized[:cluster] + unsized[cluster : cluster + 12] * 1100 + unsized[cluster:])
     again = list(read_is3_frames(path))
     assert len(again) == 2 and all(np.array_equal(a, b) for a, b in zip(again, decoded))
+    # Frames as Blocks in BlockGroups, Matroska's other way to store them (no real video has
+    # it): they count and decode like the others.
+    _is3(path, [b"visible"], frames, attachment, size, grouped=True)
+    again = list(read_is3_frames(path))
+    assert len(again) == 2 and all(np.array_equal(a, b) for a, b in zip(again, decoded))
+    assert read_is3(path, extract=False)["FrameCount"] == 2
     # A Segment declared longer than the file, as one real video has it: nothing is missing.
     path.write_bytes(resized(good, 12, len(good)))
     again = list(read_is3_frames(path))
@@ -1214,8 +1791,13 @@ def test_is3_unusual_or_damaged_container(tmp_path):
     # Damage ends in ValueError, which callers and the command line handle, not in whatever
     # the first out-of-place byte happens to break.
     track_number = b"\xd7" + (1 << 56 | 1).to_bytes(8, "big") + b"\x02"
+    no_integer = "Invalid or truncated EBML integer"
     damaged = [
-        ("truncated", good[:3]),  # cut inside the first element id
+        (no_integer, good[:3]),  # cut inside the first element id
+        (no_integer, good[:4]),  # or right after it
+        (no_integer, good[:9]),  # or inside the size that follows
+        (no_integer, good[: cluster + 6]),  # or inside a later one
+        (no_integer, good[:cluster] + bytes(20) + good[cluster + 20 :]),  # none starts with 0
         ("past the end", good[: good.index(frames[0]) + 9]),  # cut inside a frame
         ("No Fluke attachment", good[: good.index(frames[1]) - 13]),  # or between two elements
         ("past the end", good[:300] + b"\xff" * (len(good) - 300)),  # a block of unknown size
@@ -1264,7 +1846,8 @@ def test_is3_audio_in_other_forms(tmp_path):
     frames, attachment, _ = _clip()
     sounds = [np.arange(888, dtype="<i2").tobytes(), np.arange(-896, 0, dtype="<i2").tobytes()]
     path = tmp_path / "clip.is3"
-    _is3(path, [b"visible"] * 5, frames, attachment, (WIDE, 5), sounds, (16000.0, 2, 16))
+    rate = struct.pack(">f", 16000.0)  # Matroska floats are 4 or 8 bytes: this one is 4
+    _is3(path, [b"visible"] * 5, frames, attachment, (WIDE, 5), sounds, (rate, 2, 16))
     video = read_is3(path, output_dir=tmp_path / "out")
     assert video["AudioDuration"] == (888 + 896) / 2 / 16000  # two channels
     with wave.open(video["audio_path"]) as audio:
@@ -1306,10 +1889,12 @@ def test_is3_recording_time_of_one_frame_or_none(tmp_path, monkeypatch):
     video = read_is3(_is3(path, [b"v"], [], attachment, (WIDE, 5)), extract=False)
     assert video["StartDateTime"] is video["EndDateTime"] is video["FrameRate"] is None
     assert video["FrameCount"] == 1 and video["size"] == [WIDE, 4]
-    calls = []
-    monkeypatch.setattr(is3, "_decode_frame", lambda *a, f=_decode_frame: calls.append(a) or f(*a))
+    calls = _decoder_calls(monkeypatch)
     read_is3(_is3(path, [b"v"], frames, attachment, (WIDE, 5)), extract=False)
     assert calls and all(call[3:] == (WIDE,) for call in calls)  # header rows only
+    path.write_bytes(path.read_bytes().replace(b"V_FLUKE/HUFF", b"V_FLUKE/ABCD"))
+    video = read_is3(path, extract=False)  # another Fluke codec is named, not decoded
+    assert video["ThermalCodecID"] == "V_FLUKE/ABCD" and video["StartDateTime"] is None
 
 
 def test_is3_frame_info_with_one_range_one_frame_at_a_time(tmp_path, monkeypatch):
@@ -1320,11 +1905,65 @@ def test_is3_frame_info_with_one_range_one_frame_at_a_time(tmp_path, monkeypatch
     info = list(read_is3_frame_info(path))
     assert [frame["RangeLimits"] for frame in info] == [[-30.0, 410.0]] * 3 + [None, [-30.0, 410.0]]
     assert info[3] == dict.fromkeys(info[0], None) | {"Index": 3}
-    calls = []
-    monkeypatch.setattr(is3, "_decode_frame", lambda *a, f=_decode_frame: calls.append(a) or f(*a))
+    calls = _decoder_calls(monkeypatch)
     generator = read_is3_frame_info(path)
     assert calls == []
     assert next(generator)["Index"] == 0 and len(calls) == 1
+
+
+def test_measurement_parameters_missing_or_below_one(tmp_path):
+    member = "Images/Main/IRImageInfo.gpbenc"
+    image = read_is2(_wide_is2(tmp_path / "a.is2", {member: _message((10, 0.9))}))
+    assert (image["BackgroundTemp"], image["Transmission"]) == (20.0, 1.0)
+    # A transmission below 1 is applied with the emissivity: 1.0 * 0.9 is the 0.9 of the counts.
+    info = _message((10, 1.0), (11, 22.0), (12, 0.9))
+    image = read_is2(_wide_is2(tmp_path / "b.is2", {member: info}))
+    assert (image["Emissivity"], image["Transmission"]) == (1.0, 0.9)
+    np.testing.assert_allclose(image["data"].ravel(), WIDE_TEMPERATURES, atol=0.5)
+    bare = _is3(tmp_path / "c.is3", [], [], _message((4, _camera_info())))
+    video = read_is3(bare, extract=False)
+    assert [video[k] for k in ("Emissivity", "BackgroundTemp", "Transmission")] == [0.95, 20.0, 1.0]
+
+
+def test_emissivity_that_no_surface_has(tmp_path):
+    # Above 1 (150 is a percentage) it counts as 1; 0 divides nothing by zero.
+    member = "Images/Main/IRImageInfo.gpbenc"
+    black, more, none = (
+        read_is2(_wide_is2(tmp_path / "a.is2", {member: _message((10, e), (11, 22.0))}))["data"]
+        for e in (1.0, 150.0, 0.0)
+    )
+    assert np.array_equal(more, black) and np.isfinite(none).all()
+
+
+def test_is3_output_path_is_relative_when_the_given_one_is(tmp_path, monkeypatch):
+    frames, attachment, _ = _clip()
+    _is3(tmp_path / "clip.is3", [b"v"], frames, attachment, (WIDE, 5))
+    monkeypatch.chdir(tmp_path)
+    assert read_is3("clip.is3")["visible_video_path"] == "clip_visible.h264"
+
+
+# --- command line ---------------------------------------------------------------------
+
+
+def test_cli_prints_summary_and_exports_csv(tmp_path, capsys):
+    path = _classic_is2(tmp_path / "a.is2", TEMPERATURES, LOW_RANGE, 0.95, 22.0)
+    assert main([str(path), "--export-csv", str(tmp_path / "out.csv")]) == 0
+    out = capsys.readouterr().out
+    assert "Size: 8 x 6" in out and "Emissivity: 0.95, transmission: 1, background: 22.0" in out
+    assert "Captured: unknown" in out
+    assert "File: a.is2" in out and "Camera: Fluke TiTest (serial TiTest-123)" in out
+    assert main([str(path), "--info"]) == 0 and main([str(path), "--stats"]) == 0  # still accepted
+    assert "min -20.0 °C, max 390.0 °C, average 185.0 °C, center 145.7 °C" in out
+    np.testing.assert_allclose(
+        np.loadtxt(tmp_path / "out.csv", delimiter=","), read_is2(path)["data"], atol=0.005
+    )
+    assert main([str(tmp_path / "missing.is2")]) == 1
+    assert main([str(_rex_is2(tmp_path / "b.is2", "TiNew", range(WIDTH * HEIGHT)))]) == 1
+    (tmp_path / "cut.is2").write_bytes(path.read_bytes()[:-30])  # a half-copied file
+    assert main([str(tmp_path / "cut.is2")]) == 1
+    capsys.readouterr()
+    assert main([str(_wide_is2(tmp_path / "wide.is2"))]) == 0
+    assert "Captured: 2026-12-18 10:50:20.135" in capsys.readouterr().out.splitlines()
 
 
 def test_cli_describes_a_video(tmp_path, capsys):
@@ -1345,6 +1984,13 @@ def test_cli_describes_a_video(tmp_path, capsys):
     _is3(path, [b"visible"] * 5, frames, attachment, (WIDE, 5))
     assert main([str(path)]) == 0
     assert "Audio" not in capsys.readouterr().out
+    # What the file does not say is not printed as None: no visible frames, no Duration element.
+    _is3(path, [], frames, attachment, (WIDE, 5))
+    path.write_bytes(path.read_bytes().replace(b"\x44\x89", b"\x44\x88", 1))
+    assert main([str(path)]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert "Visible-light video: 640 x 480 -> not written" in out
+    assert any(line.startswith("Duration: unknown, 5 frames") for line in out)
 
 
 # --- regression tests against real sample files ---------------------------------------

@@ -10,6 +10,11 @@ Read Fluke thermal camera files in Python, without SmartView:
 
 The only dependency is NumPy.
 
+Checked against per-pixel temperature exports of images from a Ti300, a Ti480P, a TiS75+ and a
+PTi120, and of videos from a Ti300 and a Ti480P. Other models that store their frame the way
+the Ti300 does are read by the same code; anything else is refused rather than guessed. See
+[Supported cameras and accuracy](#supported-cameras-and-accuracy).
+
 ```bash
 pip install fluke-thermal-reader
 ```
@@ -91,7 +96,7 @@ That string is wrong in every file that has one (Fluke's software prints 10:57:3
 00:00:39); the time now comes from the camera's own record.
 
 Errors: `FileNotFoundError` for a missing file, `ValueError` for a wrong extension,
-`zipfile.BadZipFile` (rarely `zlib.error` or `OSError`) for a truncated or damaged file, and
+`zipfile.BadZipFile` (rarely `OSError`) for a truncated or damaged file, and
 `UnsupportedCameraError` (a `ValueError`) when the file is a valid `.is2` or `.is3` whose
 thermal data this library cannot decode. Other damage raises a plain `ValueError`.
 
@@ -171,10 +176,15 @@ as it comes.
 - `read_is3_frames(path, start, stop, step)` selects frames the way a slice does:
   `read_is3_frames(path, 100, 200)`, `read_is3_frames(path, -1)` for the last frame,
   `read_is3_frames(path, step=9)` for one frame in nine.
-- Decoding takes about 30 ms per 640x480 frame (6 ms at 320x240), so a long video
-  takes a minute or two. Most frames are stored as the difference from the previous one, with a
+- Decoding takes about 5 ms per 640x480 frame (2.5 ms at 320x240), so a long video takes
+  about half a minute. Most frames are stored as the difference from the previous one, with a
   complete frame every 9 frames or sooner: a skipped frame costs nothing unless a selected
   frame depends on it.
+- Runs of frames do not depend on each other, so several processes can each read their own
+  `start` to `stop`: `concurrent.futures.ProcessPoolExecutor`, with the function it runs
+  defined in a module and the pool started under `if __name__ == "__main__":`. Reduce the
+  frames in the process that decodes them: one 640x480 frame is 2.5 MB to send back. The
+  1498 frames of a 640x480 video took 8 s in one process, 4 s in four and 3 s in eight.
 - Now and then a camera records a frame that is not a picture, or only the top of one (one
   to three frames in 19 of the 45 Ti300 videos, none in the 68 Ti480P ones). Such a
   frame is yielded as all `NaN`, with a warning, so that the others keep their place: use
@@ -182,6 +192,9 @@ as it comes.
 - Temperatures are computed with the emissivity, background temperature and transmission
   stored in the video, which `read_is3` returns as `Emissivity`, `BackgroundTemp` and
   `Transmission`. They are the same for every frame of a video.
+
+A damaged or truncated video is a `ValueError`; `read_is3_frames` and `read_is3_frame_info`
+check the path when called and meet the damage when the frames are read.
 
 ### What `read_is3` returns
 
@@ -210,7 +223,7 @@ visible-light track and the audio track next to the source file, or into `output
 
 `read_is3_frame_info(path, start, stop, step)` yields one `dict` per thermal frame, selected
 like `read_is3_frames` does, so the two can be zipped. It decodes only the first row of each
-frame, about 2 ms a frame.
+frame, under 1 ms a frame.
 
 | Key | Type | Description |
 |-----|------|-------------|
@@ -260,9 +273,10 @@ ruff check . && ruff format --check .
 mypy
 ```
 
-Part of the test suite builds small `.is2` files in memory and runs anywhere. The rest compares
-real files against their reference exports and is skipped when there are none: the samples are
-not part of the repository. To run it on your own files, lay them out like this:
+Part of the test suite builds small `.is2` and `.is3` files in a temporary folder and runs
+anywhere. The rest compares real files against their reference exports and is skipped when
+there are none: the samples are not part of the repository. To run it on your own files, lay
+them out like this:
 
 ```
 samples/
@@ -273,9 +287,10 @@ samples/
 ```
 
 The `.txt` or `.csv` is what SmartView writes with *export all temperatures* (one value per
-pixel, °C). An image without it is only checked for being readable. The `.mat` of a video is a
-MATLAB v7.3 file holding the frames as `T_matrix` (`uint16`, frames x height x width, scaled
-linearly between the root attributes `Tmin` and `Tmax`, in °C); comparing with it needs `h5py`
+pixel, °C). An image without it is still checked against itself (capture time, markers against
+the temperatures, thermal region, range limits). The `.mat` of a video is a MATLAB v7.3 file
+holding the frames as `T_matrix` (`uint16`, frames x height x width, scaled linearly between
+the root attributes `Tmin` and `Tmax`, in °C); comparing with it needs `h5py`
 (`pip install h5py`), and is skipped without.
 
 [`docs/is2_format.md`](https://github.com/LoriGH25/FlukeReader_Python/blob/main/docs/is2_format.md) describes the file format as far as it is understood.
@@ -285,7 +300,7 @@ entry, empty `dist/`, then
 
 ```bash
 python -m build
-twine check dist/*
+twine check --strict dist/*
 twine upload dist/*
 ```
 

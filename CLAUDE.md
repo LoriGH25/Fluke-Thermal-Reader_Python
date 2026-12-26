@@ -29,10 +29,11 @@ pytest tests/test_reader.py::test_classic_file_round_trips_temperatures
 ruff check . && ruff format --check .   # line length 100
 mypy                                    # package only, disallow_untyped_defs
 
-python -m build && twine check dist/*   # release artifacts; version lives in fluke_thermal_reader/__init__.py
+python -m build && twine check --strict dist/*   # release artifacts; version lives in fluke_thermal_reader/__init__.py
 ```
 
-`.github/workflows/ci.yml` runs ruff, mypy and pytest on the oldest and newest supported Python (3.9, 3.15), on `ubuntu-24.04`
+`.github/workflows/ci.yml` runs ruff, mypy, pytest and the build on the oldest and newest supported Python (3.9, 3.15), and pytest on the
+oldest supported NumPy (1.20), on `ubuntu-24.04`
 because newer runner images have no Python 3.9.
 
 ## Sample data and how correctness is checked
@@ -49,7 +50,7 @@ export: `T_matrix`, shape `(frames, height, width)` `uint16`, with `Tmin`/`Tmax`
 scaling to °C. Eleven of its 1498 frames (186-188, 523-530) are wrong in the export itself; the notes
 explain how that was established. `test_is3_thermal_frames_match_export` compares a spread of frames with
 it and needs `h5py`, which is deliberately not a dev dependency (`pip install h5py`; skipped without).
-To compare all 1498 frames (about a minute), loop over `read_is3_frames` and `T_matrix` yourself.
+To compare all 1498 frames (about half a minute), loop over `read_is3_frames` and `T_matrix` yourself.
 
 The codec was also run over 113 videos, the sample and 112 that are not in `samples/` (68 from the Ti480P, 45 from a Ti300,
 two of which are the same recording under two names: counts are of files;
@@ -64,8 +65,12 @@ Rules learned the hard way:
   smooth, plausible image: wrong emissivity source, wrong emissivity law, wrong calibration range, wrong
   payload extraction. When touching temperature conversion, run the suite and look at the error against
   SmartView, per file.
-- The synthetic tests (tiny `.is2` archives built in memory with a 15-line protobuf writer) are what CI
+- The synthetic tests (tiny `.is2` and `.is3` files that the tests write themselves) are what CI
   can run. They prove the code is self-consistent, not that it matches Fluke. Only the sample files do.
+  They were checked with 1,117 faults planted in `_huff.py`, `is2.py` and `is3.py`: the ones no test caught
+  got a test, except those that change nothing, only the time, or only a big-endian machine or a frame of
+  over 64 MB. No test measures time.
+- pytest turns warnings into errors (`filterwarnings` in `pyproject.toml`): a test that expects one says so.
 - SmartView's export of the three Ti480P frames it saved from a video is scrambled:
   480x360 cells holding the first 172,800 values of the 640x480 frame in file order, i.e. rows cut at the
   wrong length. The reader's 640x480 image is the right one. The values are still ground truth when
@@ -85,7 +90,7 @@ Rules learned the hard way:
 
 ## Architecture
 
-Five small modules, no classes besides one `NamedTuple` and one exception:
+Six small modules, no classes besides two `NamedTuple`s and one exception:
 
 - `_protobuf.py` — schema-less protobuf wire-format reader. All Fluke `*.gpbenc` files are protobuf
   messages; `parse()` returns `{field_number: [values]}`, and `first()` returns one value and checks its
@@ -100,13 +105,15 @@ Five small modules, no classes besides one `NamedTuple` and one exception:
   `camera_info`, `clock`, `frame_header`, `display_settings`, `thermal_region`, `markers`, `frame_range`,
   `range_limits`. They are not public API (`__init__` does not export them).
 - `is3.py` — `read_is3()`, `read_is3_frames()` and `read_is3_frame_info()`. `_decoded` walks the chain of
-  delta frames for both generators; with `limit` `_decode_frame` stops after the first row, which is all
-  the header reader needs (2 ms a frame). `_index` is a minimal EBML walker over an `mmap` of the
+  delta frames for both generators; with `limit` `decode_frame` stops after the first row, which is all
+  the header reader needs (0.3 ms a frame). `_index` is a minimal EBML walker over an `mmap` of the
   file (`_elements` keeps a stack instead of recursing: nested or unknown-size elements must not hit the
-  recursion limit) that records where the frames of each track are; `_decode_frame` is the thermal codec. H.264 frames
+  recursion limit) that records where the frames of each track are. H.264 frames
   are copied from the map to the output file, audio blocks into a WAV with the stdlib `wave`, both only
   after everything else was read (a damaged file leaves nothing behind). Reuses `is2.camera_info()`,
   `_measurement_parameters()` and `_read_ir_data()` on the attachment and on each decoded frame.
+- `_huff.py` — the thermal codec. `decode_frame()` turns the bytes of one frame into its samples; it knows
+  nothing of files, headers or temperatures.
 - `cli.py` — `fluke_thermal_reader FILE [--export-csv OUT]`.
 - `__init__.py` — public API (`read_is2`, `read_is3`, `read_is3_frames`, `read_is3_frame_info`, `UnsupportedCameraError`) and `__version__`
   (single source of the version; `pyproject.toml` reads it).
@@ -128,7 +135,8 @@ self-describing, handled generically, no per-model code:
   export every range with a different curve is off by 70 °C or more (Ti300 ranges 0 and 2 share one
   curve and differ only in their limits, so its 511 stills do not tell them apart; its videos do: frames
   with 511 are capped below 90 °C in the exports, frames with 509 go on to 260 °C). It is still inferred, not documented, so there is
-  a fallback that picks the range reproducing the display range and emits a warning. If that warning ever
+  a fallback that picks the range reproducing the display range and emits a warning (and refuses the file
+  when it has no display range either). If that warning ever
   fires on a real file, the header rule needs revisiting.
 - Emissivity is corrected **in the count domain** (`counts = e*S(T_obj) + (1-e)*S(T_bg)`), with the precise
   emissivity from `IRImageInfo` field 10. `S(T_bg)` and the corrected counts are each rounded to whole
@@ -140,7 +148,7 @@ self-describing, handled generically, no per-model code:
   is never assumed.
 - Results are clamped to the range's hard limits (fields 5/6), as SmartView does.
 - `convert` in `_read_ir_data` runs the conversion once per count value when the counts span fewer
-  values than the picture has pixels (nearly always), then looks the pixels up: 25 ms -> 2 ms at
+  values than the picture has pixels (nearly always), then looks the pixels up: 23 ms -> 1 ms at
   640x480. It is bit-identical only because every step is per pixel (38 stills and 1,859 frames of
   the 113 videos, old against new): a step that looks at a pixel's neighbours must not go in there.
 - Unverified: transmission < 1 (applied as `e * transmission`; every `IR.data` sample has 1.0). The
@@ -241,9 +249,27 @@ Don't add a parallel object API, and no raw-dump API either: a key is added when
   85 to 90 °C there are measurements above the calibrated 80 °C. Every other pixel of those frames agrees.
 - The sample's `.mat` disagrees on 11 frames and is the wrong side there (see the notes). Do not "fix" the
   decoder to match them.
-- About 30 ms per 640x480 frame (6 ms at 320x240), nearly all of it `_decode_frame`: 20 ms is the
-  Python loop that finds where each symbol starts (the only sequential step), 2 ms the conversion.
-  Jumping to one frame costs about 150 ms (45 ms): the delta frames before it are decoded too.
+- About 5 ms per 640x480 frame (2.5 ms at 320x240), conversion included; 32 ms (9 ms) when a
+  Python loop found where every symbol starts, the only sequential step. `decode_frame` now has three ways
+  to it: that loop (`_one_by_one`: first rows, frames under 20,480 samples, the last symbols of a longer
+  one); walkers (`_walked`: the stream is cut into stretches, each read from a little before it, all
+  walkers hopping two symbols at once in a few NumPy operations; `_stitched` keeps only the hops on the
+  chain that starts at bit 0 and `_followed` reads in a loop what is on none, 0.13% of the symbols); and,
+  for a frame that repeats the one before it (one in three), its few symbols that are not the 1-bit code
+  (`_repeated`). They give the same samples: compared bit for bit with the loop alone on every frame of
+  the 113 videos, through `decode_frame` and through the public functions. Do not touch them without
+  running both again, and time them too: the tests do not notice a decoder that got slow. The numbers at
+  the top of the module change the time only. What no video holds only the tests and made-up frames
+  cover: refusals (300,000 made-up and damaged frames, the loop's outcome on each) and a Block in a
+  BlockGroup (a new constant once overwrote the Matroska Block id, which no video could show).
+- `scratch` (`_decoded` -> `decode_frame`) keeps the decoder's large arrays from frame to frame, a gain only
+  where the allocator returns them to the system (Windows). It belongs to one generator: shared, two
+  threads get each other's temperatures. No array of it may be returned.
+- Tried and left out: `zlib` for the bitstream (it takes canonical codes only; none of the sample's tables
+  is), and two symbols a step in `_followed` too (faster on made-up frames only, for 70 lines more).
+- Jumping to one frame costs about 30 ms (20 ms): the index of the file and the delta frames
+  before it. Several processes can each read their own run of frames (8 s, 4 s with four, 3 s
+  with eight for the 1498 frames of the sample).
 - `read_is3`'s `ThermalRegion` is where the thermal picture lies in the visible one (VLImageInfo, attachment
   field 7: corner in 15/16, size in 17/18, in pixels of the picture whose size is in 1/2, all zigzag; 9/10
   is in other units and wrong on a camera still). It is the same in every video of a camera:

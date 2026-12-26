@@ -229,7 +229,7 @@ DTD or entity; a damaged one reads as no notes.
 
 | Field | Meaning |
 |-------|---------|
-| 1 | Range number `n` (0, 2, 4 on a Ti300; 0, 2 on a Ti480P) |
+| 1 | Range number `n`, the varint as stored: 0, 2, 4 on a Ti300; 0, 2 on a Ti480P. Read as a `sint` these are 0, 1, 2 (first, second, third range); the `511 - n` rule and the code use the stored value |
 | 3, 4 | Calibrated range, °C (e.g. -20, 650): `MeasurementRange` |
 | 5, 6 | Hard limits, °C (e.g. -30, 660). SmartView clamps temperatures to these and marks values outside 3..4 with `~`. One exception seen, in videos: range 0 of a Ti300 says 90 here, and the reference exports stop at 85. That 85 is Fluke's desktop software: most `.is2` files it saved from those videos hold 85 in this field, next to a copy of the video's calibration that says 90 (see `docs/is3_video_codec_notes.md`). The reader follows whichever the file holds. |
 | 9 (repeated) | Curve segment: `1` = T low, `2` = T high, `3` = c, `4` = b, `5` = a |
@@ -263,7 +263,7 @@ Rounding only one of the two terms, or rounding down or up, does not reproduce t
 A pixel's temperature depends on its count alone, so the library works the formula out once
 for every count value between the lowest and the highest of the picture and looks the pixels
 up, unless the counts span more values than the picture has pixels. The numbers are the same
-bit for bit; a 640x480 picture takes 2 ms instead of 25.
+bit for bit; a 640x480 picture takes 1 ms instead of 23.
 
 Applying the correction to temperatures with a T⁴ law instead, as earlier versions did, is only
 a good approximation near the background temperature: at 620 °C and emissivity 0.27 it is off

@@ -22,6 +22,7 @@ from typing import Any, Optional, Union
 
 import numpy as np
 
+from ._huff import THERMAL_CODEC, decode_frame
 from ._protobuf import child, first, parse
 from .is2 import (
     UnsupportedCameraError,
@@ -37,6 +38,8 @@ from .is2 import (
     range_limits,
     thermal_region,
 )
+
+__all__ = ["read_is3", "read_is3_frame_info", "read_is3_frames"]
 
 # Matroska element IDs (https://www.matroska.org/technical/elements.html)
 _MASTERS = frozenset(
@@ -56,16 +59,17 @@ _SAMPLING_FREQUENCY, _CHANNELS, _BIT_DEPTH = 0xB5, 0x9F, 0x6264
 _SIMPLE_BLOCK, _BLOCK = 0xA3, 0xA1
 _ATTACHED_FILE, _FILE_NAME, _FILE_DATA = 0x61A7, 0x466E, 0x465C
 
-_THERMAL_CODEC = "V_FLUKE/HUFF"
 _PCM_CODEC = "A_PCM/INT/LIT"  # audio samples as they are: signed, little-endian
 
 
 def _vint(buf: Any, pos: int, keep_marker: bool = False) -> tuple[int, int]:
     """Read an EBML variable-length integer at ``pos``; returns ``(value, next_pos)``."""
-    length = 9 - int.from_bytes(buf[pos : pos + 1], "big").bit_length()
+    lead = buf[pos] if pos < len(buf) else 0
+    length = 9 - lead.bit_length()
     if length > 8 or pos + length > len(buf):
         raise ValueError(f"Invalid or truncated EBML integer at offset {pos}")
-    value = int.from_bytes(buf[pos : pos + length], "big")
+    # Most are one byte long (the id of a block, a track number), and need no slice.
+    value = lead if length == 1 else int.from_bytes(buf[pos : pos + length], "big")
     return (value if keep_marker else value & ((1 << (7 * length)) - 1)), pos + length
 
 
@@ -101,7 +105,6 @@ def _children(data: bytes) -> dict[int, bytes]:
     return {element_id: data[a:b] for element_id, a, b in _elements(data, 0, len(data))}
 
 
-_UNCHANGED = bytes.fromhex("0000 0100 0000 0100 0000")  # marker, N = 1, the entry (0, 1, 0)
 _Frames = dict[int, list[tuple[int, int]]]  # track number -> (start, end) of each frame
 
 
@@ -249,7 +252,8 @@ def read_is3(
             elif codec.startswith("V_FLUKE"):
                 width, rows = track["size"]  # the first row of a frame is a header
                 result["ThermalCodecID"], result["size"] = codec, [width, max(rows - 1, 0)]
-                result.update(_recording_time(buf, blocks, width, rows))
+                if codec == THERMAL_CODEC:  # the only codec this reader decodes
+                    result.update(_recording_time(buf, blocks, width, rows))
             elif codec.startswith("A_"):
                 result["AudioCodecID"] = codec
                 hertz, count, bits = track["audio"]
@@ -342,7 +346,7 @@ def read_is3_frame_info(
     ``datetime`` without time zone), ``MeasurementRange`` and ``RangeLimits`` (the range the
     frame was taken in: it changes during a video), ``DisplayRange`` (the colour scale the
     camera was showing) and ``Distance`` (metres). Only the first row of each frame is
-    decoded, which takes about 2 ms a frame. Everything but ``Index`` is ``None`` for a
+    decoded, which takes under 1 ms a frame. Everything but ``Index`` is ``None`` for a
     frame without a header; a picture that stops part way (see ``read_is3_frames``) has one.
 
     ``Time`` is what tells how much time passed: the container stamps the frames 1/9 s apart
@@ -359,9 +363,9 @@ def _thermal_track(
     path: Path, tracks: dict[int, dict[str, Any]], frames: _Frames
 ) -> tuple[int, int, list[tuple[int, int]]]:
     """Width, rows (the first one is a header) and blocks of the thermal track."""
-    number = next((n for n, track in tracks.items() if track["codec"] == _THERMAL_CODEC), None)
+    number = next((n for n, track in tracks.items() if track["codec"] == THERMAL_CODEC), None)
     if number is None:
-        raise UnsupportedCameraError(f"No {_THERMAL_CODEC} thermal track in {path.name}.")
+        raise UnsupportedCameraError(f"No {THERMAL_CODEC} thermal track in {path.name}.")
     width, rows = tracks[number]["size"]
     return width, rows, frames.get(number, [])
 
@@ -374,9 +378,11 @@ def _decoded(
     limit: Optional[int] = None,
 ) -> Iterator[np.ndarray]:
     """Decode the frames ``indices`` (ascending) of a thermal track, or their first ``limit``
-    samples. Frames in between are only decoded when a wanted one depends on them."""
+    samples. Frames in between are only decoded when a wanted one depends on them. The arrays
+    are for reading only: the next delta frame is added to the last one."""
     samples: Optional[np.ndarray] = None
     decoded = -1  # index of the frame `samples` holds
+    scratch: dict[str, np.ndarray] = {}  # the decoder's large arrays, kept from frame to frame
     for index in indices:
         # A delta frame (first payload byte 0) needs every frame since the last one that is
         # not.
@@ -384,7 +390,7 @@ def _decoded(
         while begin > decoded + 1 and buf[blocks[begin][0] : blocks[begin][0] + 1] == b"\x00":
             begin -= 1
         for a, b in blocks[begin : index + 1]:
-            samples = _decode_frame(buf[a:b], samples, count, limit)
+            samples = decode_frame(buf[a:b], samples, count, limit, scratch=scratch)
         decoded = index
         assert samples is not None
         yield samples
@@ -420,19 +426,19 @@ def _frames(
         # Fields 1 and 5 of the attachment are the IRImageInfo and CalibrationData of an .is2.
         fields = parse(attachment)
         image_info = child(fields, 1)
-        calibration = first(fields, 5, b"", bytes)
         if 10 not in image_info:  # as for .is2: it decides the result, never assume one
             raise UnsupportedCameraError(f"No emissivity in the attachment of {path.name}.")
         emissivity, background, transmission = _measurement_parameters(image_info)
+        ranges = _ranges(first(fields, 5, b"", bytes))  # one calibration for all the frames
 
         indices = range(*slice(start, stop, step).indices(len(blocks)))
         for index, samples in zip(indices, _decoded(buf, blocks, indices, width * rows)):
             # A decoded frame is laid out like the IR.data of an .is2: header row, then counts.
-            raw = samples.astype("<u2").tobytes()
-            if frame_header(raw[: 2 * width]) and samples[width:].all():
+            samples = samples.astype("<u2", copy=False)
+            if frame_header(samples[:width].tobytes()) and 0 not in samples[width:]:
                 yield _read_ir_data(
-                    raw,
-                    calibration,
+                    samples,
+                    ranges,
                     image_info,
                     (width, rows - 1),
                     emissivity * transmission,
@@ -448,85 +454,3 @@ def _frames(
                     stacklevel=2,
                 )
                 yield np.full((rows - 1, width), np.nan)
-
-
-def _decode_frame(
-    payload: bytes, previous: Optional[np.ndarray], count: int, limit: Optional[int] = None
-) -> np.ndarray:
-    """Decode one ``V_FLUKE/HUFF`` frame into its ``count`` ``uint16`` samples, or into the
-    first ``limit`` of them (``previous`` is then the same part of the previous frame).
-
-    The payload is a 2-byte marker, an int16 N, N table entries of three int16 (code, code
-    length, value) and a bitstream that is read least significant bit first. An entry matches
-    when the next ``length`` bits equal the low bits of its code; the last entry is an escape,
-    followed by the symbol itself as 16 bits. Symbols are differences: to the previous sample
-    in a keyframe (marker 01 01), to the same sample of the previous frame otherwise (00 01).
-    Two more kinds of frame hold no such stream: the samples as they are (first byte 02), and
-    "same as the previous frame" (00 00).
-    """
-    marker, entries = payload[:2], int.from_bytes(payload[2:4], "little")
-    wanted = count if limit is None else limit
-    if marker in (b"\x02\x00", b"\x02\x01"):  # not coded: bytes 2-3 mean nothing here
-        if len(payload) != 4 + 2 * count or wanted > count:
-            raise ValueError(f"Truncated {_THERMAL_CODEC} frame")
-        return np.frombuffer(payload, "<u2", wanted, 4)
-    # Seen in one form only: a table of the single code 0 for the symbol 0, then 0 bits.
-    if (
-        previous is not None
-        and len(payload) == len(_UNCHANGED) + 2 * -(-count // 16)
-        and payload.startswith(_UNCHANGED)
-        and not any(payload[len(_UNCHANGED) :])
-    ):
-        return previous
-    if len(marker) == 2 and marker not in (b"\x01\x01", b"\x00\x01"):  # before trusting N
-        raise UnsupportedCameraError(f"Unknown {_THERMAL_CODEC} frame type {marker.hex()!r}.")
-    if not entries or len(payload) < 4 + 6 * entries:
-        raise ValueError(f"Truncated {_THERMAL_CODEC} frame")
-    if not marker[0] and previous is None:
-        raise ValueError(f"The first {_THERMAL_CODEC} frame is not a keyframe")
-    table = np.frombuffer(payload, "<i2", 3 * entries, 4).reshape(-1, 3)
-    code, length, value = table.T.astype(np.int64)
-    if length.min() < 1 or length.max() > 16:
-        raise ValueError(f"Corrupt {_THERMAL_CODEC} frame: code length outside 1..16")
-
-    # entry_of[w]: the entry matching a 16-bit window w of the stream (bit 0 is read first).
-    entry_of = np.full(1 << 16, -1, np.int32)
-    for entry, (bits, size) in enumerate(zip(code.tolist(), length.tolist())):
-        entry_of[bits & ((1 << size) - 1) :: 1 << size] = entry
-    if (entry_of < 0).any() or (65536 >> length).sum() != 65536:
-        raise ValueError(f"Corrupt {_THERMAL_CODEC} frame: the table is not a prefix code")
-
-    # window[p]: the 16 bits starting at bit p, for every p (and a little past the end, where
-    # the 16 bits after an escape may reach). A symbol takes 32 bits at most.
-    body = payload[4 + 6 * entries :] if limit is None else payload[4 + 6 * entries :][: 4 * limit]
-    stream = np.zeros(len(body) + 4, np.uint32)
-    stream[:-4] = np.frombuffer(body, np.uint8)
-    three_bytes = stream[:-2] | stream[1:-1] << 8 | stream[2:] << 16
-    window = ((three_bytes[:, None] >> np.arange(8, dtype=np.uint32)) & 0xFFFF).ravel()
-
-    # Where each symbol starts. Only this walk is sequential: a symbol's position depends on
-    # the lengths of all those before it.
-    advance = length.astype(np.uint8)
-    advance[-1] += 16  # the escape and its 16-bit symbol
-    step = advance[entry_of][window].tobytes()
-    is_start, position = bytearray(len(step)), 0
-    try:
-        for _ in range(wanted):
-            is_start[position] = 1
-            position += step[position]
-    except IndexError:  # ran off the end
-        position = -1
-    # The symbols end inside the stream, and a whole frame uses it up but for the padding to
-    # 16 bits.
-    spare = 8 * len(body) - position
-    if position < 0 or spare < 0 or (limit is None and spare >= 16):
-        raise ValueError(f"Corrupt or truncated {_THERMAL_CODEC} frame")
-
-    starts = np.flatnonzero(np.frombuffer(is_start, np.uint8))
-    entry = entry_of[window[starts]]
-    symbols = value[entry]
-    escaped = entry == entries - 1
-    symbols[escaped] = window[starts[escaped] + length[-1]]
-    if marker[0]:  # keyframe: running sum, continuing across row ends
-        return np.cumsum(symbols).astype(np.uint16)
-    return (previous + symbols).astype(np.uint16)

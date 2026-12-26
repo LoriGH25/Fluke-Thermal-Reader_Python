@@ -15,8 +15,8 @@ frames of `.is3` videos can now be read.
   exists, 311,945 of 317,204 frames match it on every exported pixel (within 0.014 °C, or
   0.06 °C where the export is rounded to 0.1 °C), and on the others it is the export that is
   wrong. A frame the camera recorded as something other
-  than a picture comes back as `NaN`, with a warning. The codec is described in
-  `docs/is3_video_codec_notes.md`.
+  than a picture comes back as `NaN`, with a warning. A 640x480 frame takes about 5 ms, a
+  320x240 one 2.5. The codec is described in `docs/is3_video_codec_notes.md`.
 - `read_is3` reports `Emissivity`, `BackgroundTemp` and `Transmission`, and `ThermalRegion`:
   the part of the visible picture that the thermal picture covers, for overlaying the two.
 - Everything else in the files that could be identified is now returned (the fields are
@@ -34,7 +34,7 @@ frames of `.is3` videos can now be read.
     writing any file.
   - `read_is3_frame_info(path, start, stop, step)`: what changes from frame to frame (`Time`,
     `MeasurementRange`, `RangeLimits`, `DisplayRange`, `Distance`), from the header of each
-    frame, at about 2 ms a frame.
+    frame, at under 1 ms a frame.
 
 ### Fixed
 
@@ -94,19 +94,20 @@ frames of `.is3` videos can now be read.
 
 ### Improved
 
-- Damaged or truncated files raise `ValueError`, or `zipfile.BadZipFile` for a broken `.is2`
-  archive (the command line reports both as an error), instead of assorted internal errors.
+- Damaged or truncated files raise `ValueError`, or `zipfile.BadZipFile` (rarely `OSError`) for a
+  broken `.is2` archive (the command line reports them all as an error), instead of assorted
+  internal errors.
 - Nothing is extracted to disk any more. `read_is2` used to unpack every file into
   `temp_fluke_reader/` in the current directory, which broke concurrent reads and read-only
   folders.
-- Reading is more than ten times faster: 1 to 6 ms for a Ti300 image (it took 80 to 120),
-  7 ms for a Ti480P one (170) and under 40 ms for a TiS75+ one (510 to 575).
+- Reading is more than ten times faster: 2 to 5 ms for a Ti300 image (it took 80 to 120),
+  5 to 7 ms for a Ti480P one (170) and about 30 ms for a TiS75+ one (510 to 575).
 - `read_is3` streams the video instead of loading it: peak memory for a 235 MB file went from
-  250 MB to under 1 MB. Its result also carries `CameraManufacturer`, `CameraSerial` and
+  250 MB to under 2 MB. Its result also carries `CameraManufacturer`, `CameraSerial` and
   `EngineSerial`.
 - Cameras that store `IR.data` are read generically from what the file declares, so models
   beyond the tested Ti300 and Ti480P should work.
-- The package is about 1400 lines, down from about 1800, and ships its type hints (`py.typed`).
+- The package ships its type hints (`py.typed`).
 
 ## 0.3.0 (2026-07-29)
 

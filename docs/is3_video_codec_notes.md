@@ -10,8 +10,8 @@ recordings and 402,396 different frames behind them.
 Nothing here comes from Fluke documentation or a reference decoder, because none was found
 (see "Prior art" below).
 
-`read_is3_frames()` decodes the thermal track as described here (`_decode_frame` in
-`fluke_thermal_reader/is3.py`); `read_is3()` extracts the visible-light track, the audio track
+`read_is3_frames()` decodes the thermal track as described here (`decode_frame` in
+`fluke_thermal_reader/_huff.py`); `read_is3()` extracts the visible-light track, the audio track
 and the metadata; `read_is3_frame_info()` reads what the header of each frame says.
 
 ## Container
@@ -21,8 +21,9 @@ and the metadata; `read_is3_frame_info()` reads what the header of each frame sa
 - A **visible-light track**, `V_MPEG4/ISO/AVC` (standard H.264/AVC), `640x480` on both
   cameras. Fully standard: decodable and playable by anything that reads H.264. This is what
   `read_is3()` extracts, written out as a raw Annex-B elementary stream
-  (`<name>_visible.h264`; mux to `.mp4` with e.g.
-  `ffmpeg -framerate 9 -i x.h264 -c copy x.mp4`; the stream has no timing of its own).
+  (`<name>_visible.h264`). The stream has no timing of its own, so give ffmpeg one when
+  muxing to `.mp4`: `ffmpeg -framerate <FrameRate> -i x.h264 -c copy x.mp4`, with the
+  `FrameRate` that `read_is3()` returns (see "Frames and time" for why not 9).
 - A **thermal track**, `V_FLUKE/HUFF`, declared one row taller than the image: `640x481` on
   the Ti480P, `320x241` on the Ti300. Row 0 is a header, see below.
 - In 10 of the 113 videos, an **audio track** (`A_PCM/INT/LIT`: 16-bit samples, one channel,
@@ -214,9 +215,9 @@ taking them from the attachment is the same as taking them from each frame.
 
 `read_is3_frame_info()` returns the index, the clock, the range, the colour scale and the
 distance of each frame. The header is the first row of the frame and the frame is coded from
-its first sample on, so the reader decodes that row alone: about 2 ms a frame, against 6 to
-30 for the whole frame. Markers (field 2) and `VLImageInfo` (field 7) are the same in every
-frame of a video and come from the attachment.
+its first sample on, so the reader decodes that row alone: 0.3 ms a frame, against 2.5 to 5
+for the whole frame. Markers (field 2) and `VLImageInfo` (field 7) are the same in every frame
+of a video and come from the attachment.
 
 ### Frames that are not pictures
 
@@ -343,16 +344,62 @@ frame that agrees has one.
 
 ## Implementation
 
-`_decode_frame` builds a 65536-entry table indexed by the next 16 bits of the stream, which
-gives the matching entry in one lookup. The 16-bit window at every bit position, the values and
-the running sums are NumPy operations; only finding where each symbol of a frame starts is a
-Python loop. Decoding and converting a frame takes about 30 ms at 640x480 and 6 ms
-at 320x240, nearly all of it decoding: the conversion to temperatures is done once per count
-value, not once per pixel (see "Calibration" in `docs/is2_format.md`). A whole video does not fit in memory as `float64` (1498 frames of 640x480 are
+The codec is a module of its own, `fluke_thermal_reader/_huff.py`: `decode_frame` takes the
+bytes of a frame and the frame before it and returns the samples. It builds a table indexed by
+the next 16 bits of the stream, which gives a symbol and the bits it takes in one lookup.
+Looking up all the symbols of a frame, and summing them, are NumPy operations. What NumPy
+cannot do in one operation is find where the symbols start, because each start depends on the
+lengths of all the symbols before it. A Python loop that goes from one symbol to the next does
+it for a first row. A whole 640x480 frame read that way takes about 30 ms, so a whole frame is
+read in one of two other ways when it can be:
+
+- **A frame that repeats the one before it** but for a few samples has a 1-bit code and a
+  stream of under 1.25 bits a sample (37% of the Ti480P's frames, 26% of the Ti300's).
+  Nearly all its symbols are that code, and any other symbol starts with the other bit, so
+  only the bits that differ from the code are looked at, each as if a symbol started there.
+  The real ones are the first, then the first at or after the end of the real one before it.
+- **Any other frame of 20,480 samples or more**: read from any bit, a Huffman stream gives a
+  few wrong symbols and then the real ones. The stream is cut into stretches of about 160
+  symbols and each is read by a walker that sets off a quarter of a stretch before it. All the
+  walkers hop at once, in a few NumPy operations, and a hop is two symbols where the next 16
+  bits hold two, which is nearly always. The hops of a walker are then checked against the
+  *chain*, the one path of symbols that starts at bit 0. What a hop takes depends on the bit
+  it starts from and on nothing else, so two paths that share a bit are the same from there
+  on. The chain enters a stretch where it left the one before; if the walker of the stretch
+  stood on that bit, or on the end of the symbol that starts there, the walker's hops from
+  there on are the chain's, and so is the bit at which it leaves. Where the chain is on no
+  walker's hops, the Python loop reads it until it is on some again. So nothing is taken on
+  trust: where the walkers were only decides how much is left to the loop, which over the 113
+  videos was 0.13% of the symbols of the Ti480P's frames and 0.14% of the Ti300's (at most
+  29% of a frame). A smaller frame is left to the loop, which is as fast on it.
+
+The three ways give the same samples: they were compared with the loop alone on every frame
+of the 113 videos, as whole frames and as first rows, and through `read_is3`,
+`read_is3_frames` and `read_is3_frame_info` (temperatures, `NaN` frames and warnings
+included). No frame of those videos is refused, so that they refuse the same frames rests on
+made-up and damaged ones: about 300,000, the same outcome on each. The tests hold frames built
+for the cases that matter: walkers that are out of step, that are stopped before the end of
+their stretch, or that the chain meets between the two symbols of a hop, a last stretch of one
+bit, the shortest and the longest stream a frame can have.
+
+Decoding and converting a frame takes about 5 ms at 640x480 and 2.5 ms at 320x240; with the
+loop on every frame it took 32 and 9. A repeated frame decodes in 0.6 ms, another in
+6 ms at 640x480 and 3 ms at 320x240, and the conversion to temperatures, done once per
+count value and not once per pixel (see "Counts to temperature" in `docs/is2_format.md`), takes
+1 ms at 640x480. What stays slow is a frame in which walkers cannot fall into step: long runs
+of a code of several bits that reads as itself from other bits too, or a damaged frame that ends
+in zeros. The loop then reads most of it, in up to twice the time it would take alone. No frame
+of the 113 videos is like that: an encoder gives a symbol with long runs a code of 1 bit. (Codes
+that all have the same length are no such case: when the lengths of a table share a factor, the
+walkers set off on multiples of it.)
+Runs of frames do not depend on each other, so several processes can each decode their own:
+the 1498 frames of the sample take 8 s in one process, 4 s in four and 3 s in eight.
+
+A whole video does not fit in memory as `float64` (1498 frames of 640x480 are
 3.7 GB), so frames are produced one at a time. To decode frame *i* alone the reader goes back
 to the last frame that is not a delta (a keyframe or a stored frame) and decodes from there.
 `read_is3_frame_info()` walks the same chain but stops each frame after its first row
-(`limit` in `_decode_frame`): a symbol takes 32 bits at most, so the first `4 * width` bytes
+(`limit` in `decode_frame`): a symbol takes 32 bits at most, so the first `4 * width` bytes
 of the bitstream are enough.
 
 The decoder is strict, because all of this rests on two cameras: a frame marker other than

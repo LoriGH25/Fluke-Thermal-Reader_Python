@@ -14,15 +14,18 @@ per-pixel SmartView exports (see ``docs/is2_format.md``). Two thermal payloads e
 import json
 import math
 import warnings
+import zlib
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional, Union
 from xml.etree import ElementTree
-from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 import numpy as np
 
 from ._protobuf import Message, child, first, parse, signed, varint_fields, zigzag
+
+__all__ = ["UnsupportedCameraError", "read_is2"]
 
 _IR_DATA = "Images/Main/IR.data"
 _REX = "CalTempDataRex.gpbenc"
@@ -86,7 +89,7 @@ def read_is2(file_path: Union[str, Path]) -> dict[str, Any]:
         names = set(archive.namelist())
 
         def member(name: str) -> bytes:
-            return archive.read(name) if name in names else b""
+            return _entry(archive, name) if name in names else b""
 
         camera, sensor_size = camera_info(member("CameraInfo.gpbenc"))
         image_info = parse(member("Images/Main/IRImageInfo.gpbenc"))
@@ -97,15 +100,16 @@ def read_is2(file_path: Union[str, Path]) -> dict[str, Any]:
         if _IR_DATA in names:
             if 10 not in image_info:  # it decides the result: never assume one
                 raise UnsupportedCameraError("No emissivity in IRImageInfo.gpbenc.")
+            ir_data = member(_IR_DATA)
             data, calibration_range = _read_ir_data(
-                member(_IR_DATA),
-                member("CalibrationData.gpbenc"),
+                np.frombuffer(ir_data[: len(ir_data) // 2 * 2], dtype="<u2"),
+                _ranges(member("CalibrationData.gpbenc")),
                 image_info,
                 sensor_size,
                 emissivity * transmission,  # window assumed at background temperature
                 background,
             )
-            header = frame_header(member(_IR_DATA)[: 2 * data.shape[1]])
+            header = frame_header(ir_data[: 2 * data.shape[1]])
         elif _REX in names:
             data, palette = _read_rex(member(_REX), sensor_size, camera["CameraModel"])
         else:
@@ -268,6 +272,33 @@ def thermal_region(vl_image_info: bytes, picture: Optional[list[int]]) -> Option
     return [round(left * x), round(top * y), round((left + wide) * x), round((top + high) * y)]
 
 
+def _measurement_parameters(image_info: Message) -> tuple[float, float, float]:
+    """(emissivity, background temperature in °C, transmission) from ``IRImageInfo``."""
+
+    def fraction(value: float) -> float:  # newer models store percent (95.0), older a fraction
+        return round(value / 100.0 if value > 1.0 else value, 6)  # also drops float32 noise
+
+    return (
+        fraction(first(image_info, 10, 0.95)),
+        float(first(image_info, 11, 20.0)),
+        fraction(first(image_info, 12, 1.0)),
+    )
+
+
+def _shape(sensor_size: tuple[int, int], samples: int, header_rows: int) -> tuple[int, int]:
+    """(height, width) of a payload of ``samples`` values preceded by ``header_rows`` rows."""
+    width, height = sensor_size
+    if width > 0 and width * (height + header_rows) == samples:
+        return height, width
+    # CameraInfo did not help (unknown layout): assume a 4:3 detector and solve
+    # width * (0.75 * width + header_rows) == samples.
+    width = round((math.sqrt(header_rows**2 + 3 * samples) - header_rows) / 1.5)
+    height = width * 3 // 4
+    if width > 0 and width % 4 == 0 and width * (height + header_rows) == samples:
+        return height, width
+    raise UnsupportedCameraError(f"Cannot determine the image size of a {samples}-sample payload.")
+
+
 # --------------------------------------------------------------------------------------
 # Markers and annotations
 # --------------------------------------------------------------------------------------
@@ -355,33 +386,6 @@ def _xml(raw: bytes) -> ElementTree.Element:
     return ElementTree.Element("none")
 
 
-def _measurement_parameters(image_info: Message) -> tuple[float, float, float]:
-    """(emissivity, background temperature in °C, transmission) from ``IRImageInfo``."""
-
-    def fraction(value: float) -> float:  # newer models store percent (95.0), older a fraction
-        return round(value / 100.0 if value > 1.0 else value, 6)  # also drops float32 noise
-
-    return (
-        fraction(first(image_info, 10, 0.95)),
-        float(first(image_info, 11, 20.0)),
-        fraction(first(image_info, 12, 1.0)),
-    )
-
-
-def _shape(sensor_size: tuple[int, int], samples: int, header_rows: int) -> tuple[int, int]:
-    """(height, width) of a payload of ``samples`` values preceded by ``header_rows`` rows."""
-    width, height = sensor_size
-    if width > 0 and width * (height + header_rows) == samples:
-        return height, width
-    # CameraInfo did not help (unknown layout): assume a 4:3 detector and solve
-    # width * (0.75 * width + header_rows) == samples.
-    width = round((math.sqrt(header_rows**2 + 3 * samples) - header_rows) / 1.5)
-    height = width * 3 // 4
-    if width > 0 and width % 4 == 0 and width * (height + header_rows) == samples:
-        return height, width
-    raise UnsupportedCameraError(f"Cannot determine the image size of a {samples}-sample payload.")
-
-
 # --------------------------------------------------------------------------------------
 # IR.data: radiometric counts + calibration curves
 # --------------------------------------------------------------------------------------
@@ -390,7 +394,7 @@ def _shape(sensor_size: tuple[int, int], samples: int, header_rows: int) -> tupl
 class _Range(NamedTuple):
     """One measurement range of the camera (e.g. -20..650 °C) and its calibration curve."""
 
-    number: int  # as stored: 0, 2, 4 for the first, second and third range (a sint)
+    number: int  # the varint as stored: 0, 2, 4 for the first, second and third range
     low: float  # SmartView clamps temperatures to [low, high]
     high: float
     segments: list[tuple[float, float, float, float]]  # (t_low, c, b, a), ascending
@@ -425,7 +429,7 @@ def _ranges(calibration: bytes) -> list[_Range]:
                 float(first(parse(segment), number, 0.0)) for number in range(1, 6)
             )
             span = (a * t_high * t_high + b * t_high + c) - (a * t_low * t_low + b * t_low + c)
-            if span >= 1.0:  # skips the all-zero segment below -180 °C and -1.0 placeholders
+            if span >= 1.0:  # skips the flat placeholder below -180 °C (1e-9) and -1.0 placeholders
                 segments.append((t_low, c, b, a))
         if segments:
             low, high = float(first(table, 5, -273.15)), float(first(table, 6, math.inf))
@@ -453,26 +457,27 @@ def range_limits(calibration_range: Optional[_Range]) -> dict[str, Optional[list
     """The result keys that describe a measurement range."""
     if calibration_range is None:
         return {"MeasurementRange": None, "RangeLimits": None}
+    calibrated = calibration_range.calibrated
     return {
-        "MeasurementRange": calibration_range.calibrated,
+        "MeasurementRange": None if calibrated is None else list(calibrated),  # the caller's own
         "RangeLimits": [calibration_range.low, calibration_range.high],
     }
 
 
 def _read_ir_data(
-    raw: bytes,
-    calibration: bytes,
+    samples: np.ndarray,
+    ranges: list[_Range],
     image_info: Message,
     sensor_size: tuple[int, int],
     emissivity: float,
     background: float,
 ) -> tuple[np.ndarray, _Range]:
-    """Temperatures of an ``IR.data`` payload, and the measurement range it was taken in."""
-    samples = np.frombuffer(raw[: len(raw) // 2 * 2], dtype="<u2")
+    """Temperatures of an ``IR.data`` payload, given as its little-endian ``uint16`` samples
+    (the header row first), and the one of the camera's measurement ``ranges`` (see
+    ``_ranges``) it was taken in."""
     height, width = _shape(sensor_size, samples.size, header_rows=1)
     header, counts = samples[:width].tobytes(), samples[width:].reshape(height, width)
 
-    ranges = _ranges(calibration)
     if not ranges:
         raise UnsupportedCameraError("No calibration curve in CalibrationData.gpbenc.")
     emissivity = min(max(emissivity, 1e-6), 1.0)
@@ -489,12 +494,20 @@ def _read_ir_data(
             return calibration_range.to_celsius(np.round((seen - reflected) / emissivity))
 
         # Every step works on one pixel at a time, so a picture whose counts span fewer values
-        # than it has pixels (nearly every one) is converted once per value: same numbers,
-        # a third of the time for 640x480.
+        # than it has pixels (nearly every one) is converted once per value: same numbers, 1 ms
+        # instead of 23 for 640x480.
         if counts.size:
             lowest, highest = int(counts.min()), int(counts.max())
             if highest - lowest < counts.size:
-                return celsius(np.arange(lowest, highest + 1))[counts - lowest]
+                by_count = np.empty(highest + 1)  # not set below `lowest`, and not read there
+                by_count[lowest:] = celsius(np.arange(lowest, highest + 1))
+                temperatures = np.empty(counts.shape)
+                # Some rows at a time: the index that NumPy needs, four times the size of the
+                # counts, then stays in the processor's cache.
+                for row in range(0, height, 32):
+                    index = counts[row : row + 32].astype(np.intp)
+                    temperatures[row : row + 32] = by_count[index]
+                return temperatures
         return celsius(counts)
 
     if len(ranges) == 1:
@@ -508,10 +521,10 @@ def _read_ir_data(
 
     # Unknown header: keep the range that best reproduces the colour scale the camera
     # displayed (IRImageInfo 14.6 / 14.7), which follows the picture's minimum and maximum.
-    display = child(image_info, 14)
-    low, high = first(display, 6), first(display, 7)
-    if low is None or high is None:
+    display = display_settings(image_info)["DisplayRange"]
+    if display is None:
         raise UnsupportedCameraError("Cannot tell which measurement range the image was taken in.")
+    low, high = display
     warnings.warn(
         "Measurement range not identified in IR.data; guessed from the display range. "
         "Please report this file so the format can be confirmed.",
@@ -614,6 +627,15 @@ def _jpeg_size(jpeg: bytes) -> Optional[list[int]]:
     return None
 
 
+def _entry(archive: ZipFile, entry: Union[str, ZipInfo]) -> bytes:
+    """The content of a member. A deflate stream that cannot be inflated is damage like a
+    wrong CRC, which zipfile itself reports as ``BadZipFile``."""
+    try:
+        return archive.read(entry)
+    except zlib.error as error:
+        raise BadZipFile(f"Damaged entry in the archive: {error}") from error
+
+
 def _largest_jpeg(archive: ZipFile, prefix: str) -> Optional[bytes]:
     """The largest JPEG under ``prefix`` (the full-resolution visible-light photo, for
     ``Images/Main/``), or ``None``."""
@@ -622,4 +644,4 @@ def _largest_jpeg(archive: ZipFile, prefix: str) -> Optional[bytes]:
         for info in archive.infolist()
         if info.filename.startswith(prefix) and info.filename.lower().endswith(".jpg")
     ]
-    return archive.read(max(jpegs, key=lambda info: info.file_size)) if jpegs else None
+    return _entry(archive, max(jpegs, key=lambda info: info.file_size)) if jpegs else None

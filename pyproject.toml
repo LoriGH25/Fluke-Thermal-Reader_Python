@@ -17,8 +17,10 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
     "Topic :: Scientific/Engineering :: Physics",
     "Topic :: Scientific/Engineering :: Image Processing",
+    "Typing :: Typed",
 ]
 dependencies = ["numpy>=1.20"]
 
@@ -41,6 +43,12 @@ version = { attr = "fluke_thermal_reader.__version__" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+filterwarnings = [
+    "error",
+    # pytest's own deprecations come from whatever plugins happen to be installed: show them,
+    # do not let them stop the run before it starts.
+    "default::pytest.PytestDeprecationWarning",
+]
 
 [tool.ruff]
 line-length = 100
