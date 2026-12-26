@@ -198,7 +198,7 @@ def _one_by_one(
     for shift in range(8):
         window[shift::8] = words  # stored as 16 bits: the ones above are dropped
         words >>= 1
-    tape, taken = memoryview(window)[: 8 * len(body)], book.astype(np.uint8).tobytes()
+    tape, taken = window.data[: 8 * len(body)], book.astype(np.uint8).tobytes()
     started = bytearray(len(tape))
     try:
         for _ in range(wanted):
@@ -452,7 +452,7 @@ def _followed(
     with long runs a code of 1 bit.) A frame made up to be like that takes up to twice as long as
     `_one_by_one` alone would.
     """
-    tape, stride = memoryview(words), taken.tobytes()
+    tape, stride = words.data, taken.tobytes()
     starts: list[int] = []
     runs: list[tuple[int, int]] = []
     walker, last = -1, len(end) - 1
