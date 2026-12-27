@@ -296,13 +296,8 @@ the root attributes `Tmin` and `Tmax`, in °C); comparing with it needs `h5py`
 [`docs/is2_format.md`](https://github.com/LoriGH25/Fluke-Thermal-Reader_Python/blob/main/docs/is2_format.md) describes the file format as far as it is understood.
 
 To release: set `__version__` in `fluke_thermal_reader/__init__.py`, add a `CHANGELOG.md`
-entry, empty `dist/`, then
-
-```bash
-python -m build
-twine check --strict dist/*
-twine upload dist/*
-```
+entry, merge into `main`, then publish a GitHub release with the tag `v` and the version
+(`v0.4.0`). `.github/workflows/publish.yml` builds the package and uploads it to PyPI.
 
 ## License
 

@@ -34,7 +34,8 @@ python -m build && twine check --strict dist/*   # release artifacts; version li
 
 `.github/workflows/ci.yml` runs ruff, mypy, pytest and the build on the oldest and newest supported Python (3.9, 3.15), and pytest on the
 oldest supported NumPy (1.20), on `ubuntu-24.04`
-because newer runner images have no Python 3.9.
+because newer runner images have no Python 3.9. `publish.yml` uploads to PyPI when a GitHub release
+is published (its tag has to be `v` and `__version__`), as a PyPI trusted publisher: there is no token.
 
 ## Sample data and how correctness is checked
 
