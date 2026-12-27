@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0
+## 0.4.0 (2026-12-27)
 
 A rewrite of the `.is2` reader after decoding the `*.gpbenc` members as the protobuf messages
 they are, instead of reading fixed byte offsets. Temperatures changed for every camera; they now

@@ -265,7 +265,7 @@ confirm what is said above about stored and "unchanged" frames on the 333 frames
 87 videos have a per-frame temperature export that could be read (`T_matrix`
 in a `.mat` file, in several layouts: `uint16` scaled between 10 and 600 °C, or `float64`;
 whole frames, or the top-left 240x180 of a Ti300 frame; some rounded to 0.1 °C). Converted
-with `is2._read_ir_data`:
+with `_common.read_ir_data`:
 
 | Camera | Videos | Export | Frames compared | Agree on every exported pixel | Mean error | Largest error |
 |--------|--------|--------|-----------------|-------------------------------|------------|---------------|
