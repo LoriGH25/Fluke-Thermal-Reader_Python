@@ -22,22 +22,22 @@ from typing import Any, Optional, Union
 
 import numpy as np
 
-from ._huff import THERMAL_CODEC, decode_frame
-from ._protobuf import child, first, parse
-from .is2 import (
+from ._common import (
     UnsupportedCameraError,
-    _measurement_parameters,
-    _ranges,
-    _read_ir_data,
+    calibration_ranges,
     camera_info,
     clock,
     display_settings,
     frame_header,
     frame_range,
     markers,
+    measurement_parameters,
     range_limits,
+    read_ir_data,
     thermal_region,
 )
+from ._huff import THERMAL_CODEC, decode_frame
+from ._protobuf import child, first, parse
 
 __all__ = ["read_is3", "read_is3_frame_info", "read_is3_frames"]
 
@@ -240,7 +240,7 @@ def read_is3(
         }
         result.update(camera_info(first(fields, 4, b"", bytes))[0])
         result["Emissivity"], result["BackgroundTemp"], result["Transmission"] = (
-            _measurement_parameters(image_info)
+            measurement_parameters(image_info)
         )
         visible: list[tuple[int, int]] = []
         sound: list[tuple[int, int]] = []
@@ -402,7 +402,7 @@ def _frame_info(
     with _mapped(path) as buf:
         tracks, frames, _, attachment = _index(buf)
         width, rows, blocks = _thermal_track(path, tracks, frames)
-        ranges = _ranges(first(parse(attachment), 5, b"", bytes))
+        ranges = calibration_ranges(first(parse(attachment), 5, b"", bytes))
         indices = range(*slice(start, stop, step).indices(len(blocks)))
         for index, row in zip(indices, _decoded(buf, blocks, indices, width * rows, width)):
             header = frame_header(row.astype("<u2").tobytes())
@@ -428,15 +428,15 @@ def _frames(
         image_info = child(fields, 1)
         if 10 not in image_info:  # as for .is2: it decides the result, never assume one
             raise UnsupportedCameraError(f"No emissivity in the attachment of {path.name}.")
-        emissivity, background, transmission = _measurement_parameters(image_info)
-        ranges = _ranges(first(fields, 5, b"", bytes))  # one calibration for all the frames
+        emissivity, background, transmission = measurement_parameters(image_info)
+        ranges = calibration_ranges(first(fields, 5, b"", bytes))  # the same for every frame
 
         indices = range(*slice(start, stop, step).indices(len(blocks)))
         for index, samples in zip(indices, _decoded(buf, blocks, indices, width * rows)):
             # A decoded frame is laid out like the IR.data of an .is2: header row, then counts.
             samples = samples.astype("<u2", copy=False)
             if frame_header(samples[:width].tobytes()) and 0 not in samples[width:]:
-                yield _read_ir_data(
+                yield read_ir_data(
                     samples,
                     ranges,
                     image_info,

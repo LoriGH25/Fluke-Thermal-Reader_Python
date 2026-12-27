@@ -26,7 +26,7 @@ from typing import Callable, NamedTuple, Optional
 
 import numpy as np
 
-from .is2 import UnsupportedCameraError
+from ._common import UnsupportedCameraError
 
 THERMAL_CODEC = "V_FLUKE/HUFF"
 _UNCHANGED = bytes.fromhex("0000 0100 0000 0100 0000")  # marker, N = 1, the entry (0, 1, 0)

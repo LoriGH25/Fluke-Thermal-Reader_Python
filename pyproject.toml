@@ -52,6 +52,7 @@ filterwarnings = [
 
 [tool.ruff]
 line-length = 100
+src = [".", "tests"] # the tests import tests/builders.py
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]

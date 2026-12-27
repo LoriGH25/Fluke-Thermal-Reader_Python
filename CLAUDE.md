@@ -24,7 +24,7 @@ Do not push to GitHub — the user pushes manually.
 pip install -e ".[dev]"      # pytest, ruff, mypy, build, twine
 
 pytest
-pytest tests/test_reader.py::test_classic_file_round_trips_temperatures
+pytest tests/test_is2.py::test_classic_file_round_trips_temperatures
 
 ruff check . && ruff format --check .   # line length 100
 mypy                                    # package only, disallow_untyped_defs
@@ -41,7 +41,7 @@ because newer runner images have no Python 3.9.
 `samples/is2/<camera model>/` (not in the repository; git-ignored) contains real `.IS2` files, most paired with a `.txt` exported
 from Fluke SmartView ("Tutte le temperature in °C": UTF-16, tab-separated grid of per-pixel temperatures
 rounded to 0.1 °C; a leading `~` marks a value outside the calibrated range) or a `.csv` (same grid,
-comma-separated). These pairs are the ground truth. `tests/test_reader.py::test_sample_matches_smartview` compares `read_is2(file)["data"]` with the
+comma-separated). These pairs are the ground truth. `tests/test_samples.py::test_sample_matches_smartview` compares `read_is2(file)["data"]` with the
 export: every pixel within the export's rounding for `IR.data` cameras, a mean-error tolerance for the
 TiS75+/PTi120.
 
@@ -66,8 +66,11 @@ Rules learned the hard way:
   payload extraction. When touching temperature conversion, run the suite and look at the error against
   SmartView, per file.
 - The synthetic tests (tiny `.is2` and `.is3` files that the tests write themselves) are what CI
-  can run. They prove the code is self-consistent, not that it matches Fluke. Only the sample files do.
-  They were checked with 1,117 faults planted in `_huff.py`, `is2.py` and `is3.py`: the ones no test caught
+  can run. They prove the code is self-consistent, not that it matches Fluke. Only the sample files do
+  (`tests/test_samples.py`). There is one test file per module; what writes the tiny files is in
+  `tests/builders.py`. Keep `tests/` without an `__init__.py` and the root without a `conftest.py`: either
+  would put the checkout on `sys.path`, and CI would no longer test the installed wheel.
+  They were checked with 1,117 faults planted in `_huff.py`, `is2.py` (then with `_common.py` in it) and `is3.py`: the ones no test caught
   got a test, except those that change nothing, only the time, or only a big-endian machine or a frame of
   over 64 MB. No test measures time.
 - pytest turns warnings into errors (`filterwarnings` in `pyproject.toml`): a test that expects one says so.
@@ -90,7 +93,7 @@ Rules learned the hard way:
 
 ## Architecture
 
-Six small modules, no classes besides two `NamedTuple`s and one exception:
+Seven small modules, no classes besides two `NamedTuple`s and one exception:
 
 - `_protobuf.py` — schema-less protobuf wire-format reader. All Fluke `*.gpbenc` files are protobuf
   messages; `parse()` returns `{field_number: [values]}`, and `first()` returns one value and checks its
@@ -98,20 +101,22 @@ Six small modules, no classes besides two `NamedTuple`s and one exception:
   `ValueError`, never in a `TypeError` further down. `child()` is `parse(first(..., bytes))`, `zigzag()`
   decodes a `sint`. `varint_fields()` is a NumPy-vectorised decoder
   for the huge unpacked repeated-varint fields that hold `CalTempDataRex` frames.
-- `is2.py` — `read_is2()`. Reads ZIP members straight from the archive (nothing is extracted to disk).
+- `_common.py` — what both formats share: `UnsupportedCameraError`, the messages a video holds like an
+  image does (`camera_info`, `clock`, `display_settings`, `measurement_parameters`, `thermal_region`,
+  `markers`), the calibration (`calibration_ranges`, `frame_range`, `range_limits`), `frame_header`, and
+  `read_ir_data`, which turns a header row and counts into temperatures. It knows nothing of files.
+  Names without a leading underscore are for `is2.py` and `is3.py`, which do not import each other; none
+  is public API (`__init__` exports only the exception).
+- `is2.py` — `read_is2()` and what only an `.is2` has (`CalTempDataRex`, notes, JSON, JPEGs). Reads ZIP members straight from the archive (nothing is extracted to disk).
   An entry that is not stored or deflated, or is encrypted, is refused as `BadZipFile` up front (real
   files have neither; `zipfile` would raise `NotImplementedError` or `RuntimeError` later).
-  Also home of what both formats share, without a leading underscore because `is3.py` imports it:
-  `camera_info`, `clock`, `frame_header`, `display_settings`, `thermal_region`, `markers`, `frame_range`,
-  `range_limits`. They are not public API (`__init__` does not export them).
 - `is3.py` — `read_is3()`, `read_is3_frames()` and `read_is3_frame_info()`. `_decoded` walks the chain of
   delta frames for both generators; with `limit` `decode_frame` stops after the first row, which is all
   the header reader needs (0.3 ms a frame). `_index` is a minimal EBML walker over an `mmap` of the
   file (`_elements` keeps a stack instead of recursing: nested or unknown-size elements must not hit the
   recursion limit) that records where the frames of each track are. H.264 frames
   are copied from the map to the output file, audio blocks into a WAV with the stdlib `wave`, both only
-  after everything else was read (a damaged file leaves nothing behind). Reuses `is2.camera_info()`,
-  `_measurement_parameters()` and `_read_ir_data()` on the attachment and on each decoded frame.
+  after everything else was read (a damaged file leaves nothing behind).
 - `_huff.py` — the thermal codec. `decode_frame()` turns the bytes of one frame into its samples; it knows
   nothing of files, headers or temperatures.
 - `cli.py` — `fluke_thermal_reader FILE [--export-csv OUT]`.
@@ -147,7 +152,7 @@ self-describing, handled generically, no per-model code:
 - An `IR.data` file without an emissivity (IRImageInfo field 10) raises: it decides the result, so it
   is never assumed.
 - Results are clamped to the range's hard limits (fields 5/6), as SmartView does.
-- `convert` in `_read_ir_data` runs the conversion once per count value when the counts span fewer
+- `convert` in `read_ir_data` runs the conversion once per count value when the counts span fewer
   values than the picture has pixels (nearly always), then looks the pixels up: 23 ms -> 1 ms at
   640x480. It is bit-identical only because every step is per pixel (38 stills and 1,859 frames of
   the 113 videos, old against new): a step that looks at a pixel's neighbours must not go in there.
@@ -205,7 +210,7 @@ Don't add a parallel object API, and no raw-dump API either: a key is added when
 `docs/is3_video_codec_notes.md` is the format reference; keep it in sync like `docs/is2_format.md`.
 
 - A decoded thermal frame is laid out exactly like an `.is2` `IR.data` payload (header row, then counts), so
-  `read_is3_frames` hands each one to `is2._read_ir_data` with the attachment's `IRImageInfo` (field 1) and
+  `read_is3_frames` hands each one to `_common.read_ir_data` with the attachment's `IRImageInfo` (field 1) and
   `CalibrationData` (field 5). The measurement range is read from each frame's own header: the sample video
   switches range at frame 347.
 - `read_is3_frames` is a generator on purpose: 1498 frames are 3.7 GB as `float64`. `start`/`stop`/`step`
