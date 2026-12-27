@@ -1,0 +1,47 @@
+name: Publish to PyPI
+
+# Publishing a GitHub release with the tag v<version> uploads that version. PyPI trusts this
+# file (project settings, Publishing: repository, publish.yml, environment pypi): no token.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+      - run: pip install build twine
+      - run: python -m build
+      - run: twine check --strict dist/*
+      # The tag and __version__ have to agree: a version on PyPI cannot be replaced.
+      - run: test -f "dist/fluke_thermal_reader-${GITHUB_REF_NAME#v}.tar.gz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  # A job of its own, so that nothing but the upload runs with the right to publish.
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/project/fluke-thermal-reader/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
